@@ -1,12 +1,22 @@
+local ADDON_NAME = ...
+local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.0.1"
+
+local QUEST_LOG_CAP = 40
+
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 frame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
 frame:RegisterEvent("PLAYER_LEVEL_UP")
 frame:RegisterEvent("BANKFRAME_OPENED")
+frame:RegisterEvent("BANKFRAME_CLOSED")
+frame:RegisterEvent("BAG_UPDATE_DELAYED")
 
 local lastBgSave = 0
 local uiFrame = nil
+local cachedSnap = nil
+local bankOpen = false
+local bankSavePending = false
 
 local MODES = {
     { id = "briefing", label = "Briefing",    tip = "Full session plan: best XP route, missed Forever buffs, gear swaps, and gold priorities." },
@@ -38,6 +48,47 @@ local LANGS = {
 }
 
 local uiState = { mode = 1, goal = 1, detail = 1, coach = 1, lang = 1 }
+
+local function ClampIndex(val, maxVal)
+    val = tonumber(val)
+    if not val or val < 1 or val > maxVal then return 1 end
+    return math.floor(val)
+end
+
+local function GetCharKey()
+    local name = UnitName("player")
+    if not name or name == "Unknown" then return nil, nil end
+    local realm = (GetNormalizedRealmName and GetNormalizedRealmName())
+        or (GetRealmName and GetRealmName())
+        or ""
+    realm = tostring(realm):gsub("%s+", "")
+    if realm ~= "" then
+        return name .. "-" .. realm, name
+    end
+    return name, name
+end
+
+local function LoadUIState()
+    local db = WarTableDB
+    if not (db and type(db._settings) == "table") then return end
+    local s = db._settings
+    uiState.mode = ClampIndex(s.mode, #MODES)
+    uiState.goal = ClampIndex(s.goal, #GOALS)
+    uiState.detail = ClampIndex(s.detail, #DETAILS)
+    uiState.coach = ClampIndex(s.coach, #COACH_MODES)
+    uiState.lang = ClampIndex(s.lang, #LANGS)
+end
+
+local function SaveUIState()
+    WarTableDB = WarTableDB or {}
+    WarTableDB._settings = {
+        mode = uiState.mode,
+        goal = uiState.goal,
+        detail = uiState.detail,
+        coach = uiState.coach,
+        lang = uiState.lang,
+    }
+end
 
 local function SafeCall(fn, fallback)
     local ok, res = pcall(fn)
@@ -93,13 +144,15 @@ local function ParseTooltipData(tip)
 
         if combined ~= "" then
             local low = combined:lower()
-            if low == "soulbound" or low:find("account bound") or low:find("warbound") then
+            if not info.bind and (low:find("account bound") or low:find("warbound")) then
+                info.bind = "Account Bound"
+            elseif not info.bind and low == "soulbound" then
                 info.bind = "Soulbound"
-            elseif low:find("binds when equipped") then
+            elseif not info.bind and low:find("binds when equipped") then
                 info.bind = "BoE"
-            elseif low:find("binds when picked up") then
+            elseif not info.bind and low:find("binds when picked up") then
                 info.bind = "BoP"
-            elseif low == "quest item" then
+            elseif not info.bind and low == "quest item" then
                 info.bind = "Quest"
             elseif low:find("^durability ") or low:find("^sell price") or low:find("^<right click") or combined:find("^\"[^\"]+\"$") then
                 -- Skip noise and flavor quotes
@@ -200,6 +253,7 @@ local function GetStats()
     stats.HP = UnitHealthMax("player") or 0
     stats.Mana = UnitPowerMax("player", 0) or 0
     if GetCritChance then stats.MeleeCrit = string.format("%.1f%%", GetCritChance() or 0) end
+    if GetRangedCritChance then stats.RangedCrit = string.format("%.1f%%", GetRangedCritChance() or 0) end
     if GetSpellCritChance then
         local maxSC = 0
         for school = 2, 7 do
@@ -209,9 +263,13 @@ local function GetStats()
         stats.SpellCrit = string.format("%.1f%%", maxSC)
     end
     if GetHaste then stats.Haste = string.format("%.1f%%", GetHaste() or 0) end
+    if GetDodgeChance then stats.Dodge = string.format("%.1f%%", GetDodgeChance() or 0) end
+    if GetParryChance then stats.Parry = string.format("%.1f%%", GetParryChance() or 0) end
+    if GetBlockChance then stats.Block = string.format("%.1f%%", GetBlockChance() or 0) end
     if GetManaRegen then
         local baseRegen, castRegen = GetManaRegen()
         if baseRegen and baseRegen > 0 then
+            stats.MP5_Out = math.floor(baseRegen * 5 + 0.5)
             stats.MP5_Cast = math.floor((castRegen or 0) * 5 + 0.5)
         end
     end
@@ -226,8 +284,12 @@ local function GetActiveBuffs()
     if not getter then return buffs end
 
     for i = 1, 40 do
-        local aura = C_UnitAuras.GetBuffDataByIndex and C_UnitAuras.GetBuffDataByIndex("player", i)
-            or C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL")
+        local aura
+        if C_UnitAuras.GetBuffDataByIndex then
+            aura = C_UnitAuras.GetBuffDataByIndex("player", i)
+        else
+            aura = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL")
+        end
         if not aura then break end
         local entry = aura.name or "Unknown"
         if aura.applications and aura.applications > 1 then
@@ -242,6 +304,25 @@ local function GetActiveBuffs()
         table.insert(buffs, entry)
     end
     return buffs
+end
+
+local function GetTempWeaponEnchants()
+    local enchants = {}
+    if not GetWeaponEnchantInfo then return enchants end
+    local hasMH, mhExp, mhCharges, _, hasOH, ohExp, ohCharges = GetWeaponEnchantInfo()
+    if hasMH then
+        local parts = { "MainHand" }
+        if mhExp and mhExp > 0 then table.insert(parts, math.ceil(mhExp / 60000) .. "m") end
+        if mhCharges and mhCharges > 0 then table.insert(parts, mhCharges .. " chg") end
+        table.insert(enchants, table.concat(parts, " "))
+    end
+    if hasOH then
+        local parts = { "OffHand" }
+        if ohExp and ohExp > 0 then table.insert(parts, math.ceil(ohExp / 60000) .. "m") end
+        if ohCharges and ohCharges > 0 then table.insert(parts, ohCharges .. " chg") end
+        table.insert(enchants, table.concat(parts, " "))
+    end
+    return enchants
 end
 
 local function GetGear(withTooltips)
@@ -277,8 +358,11 @@ end
 local function GetQuests()
     local quests = {}
     local currentHeader = ""
+    local numQuests = nil
     if C_QuestLog and C_QuestLog.GetNumQuestLogEntries then
-        for i = 1, C_QuestLog.GetNumQuestLogEntries() do
+        local numEntries, totalQuests = C_QuestLog.GetNumQuestLogEntries()
+        numQuests = totalQuests
+        for i = 1, (numEntries or 0) do
             local info = C_QuestLog.GetInfo(i)
             if info then
                 if info.isHeader then
@@ -286,7 +370,9 @@ local function GetQuests()
                 elseif not info.isHidden then
                     local qid = info.questID or 0
                     local lvl = info.difficultyLevel or info.level or 0
-                    local done = C_QuestLog.IsComplete and C_QuestLog.IsComplete(qid)
+                    local failed = C_QuestLog.IsFailed and qid > 0 and C_QuestLog.IsFailed(qid)
+                    local done = (C_QuestLog.IsComplete and qid > 0 and C_QuestLog.IsComplete(qid))
+                        or (C_QuestLog.ReadyForTurnIn and qid > 0 and C_QuestLog.ReadyForTurnIn(qid))
                     local tagStr = ""
                     if C_QuestLog.GetQuestTagInfo and qid > 0 then
                         local tagInfo = C_QuestLog.GetQuestTagInfo(qid)
@@ -296,7 +382,7 @@ local function GetQuests()
                         tagStr = string.format(" [Group:%d]", info.suggestedGroup)
                     end
                     local objParts = {}
-                    if not done and C_QuestLog.GetQuestObjectives and qid > 0 then
+                    if not done and not failed and C_QuestLog.GetQuestObjectives and qid > 0 then
                         local objs = C_QuestLog.GetQuestObjectives(qid) or {}
                         for _, o in ipairs(objs) do
                             if o.text and o.text ~= "" then
@@ -304,14 +390,23 @@ local function GetQuests()
                             end
                         end
                     end
-                    local statusStr = done and " [COMPLETE]" or (#objParts > 0 and (" {" .. table.concat(objParts, ", ") .. "}") or "")
-                    table.insert(quests, string.format("[%d] %s (%s, id:%d)%s%s",
-                        lvl, info.title or "?", currentHeader, qid, tagStr, statusStr))
+                    local statusStr = ""
+                    if failed then
+                        statusStr = " [FAILED]"
+                    elseif done then
+                        statusStr = " [COMPLETE]"
+                    elseif #objParts > 0 then
+                        statusStr = " {" .. table.concat(objParts, ", ") .. "}"
+                    end
+                    table.insert(quests, {
+                        header = (currentHeader ~= "" and currentHeader) or "Other",
+                        text = string.format("[%d] %s (id:%d)%s%s", lvl, info.title or "?", qid, tagStr, statusStr),
+                    })
                 end
             end
         end
     end
-    return quests
+    return quests, numQuests
 end
 
 local function GetProfessionsData()
@@ -353,7 +448,7 @@ local function GetTalents()
                             local def = entry and entry.definitionID and C_Traits.GetDefinitionInfo(entry.definitionID)
                             local name = def and def.overrideName
                             if (not name or name == "") and def and def.spellID then
-                                name = (C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(spellID))
+                                name = (C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(def.spellID))
                                     or (GetSpellInfo and GetSpellInfo(def.spellID))
                             end
                             if name then
@@ -390,8 +485,8 @@ end
 
 local function GetPlayerBagIndices()
     local bags = { 0, 1, 2, 3, 4 }
-    local reagentIdx = (Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag) or 5
-    if reagentIdx == 5 then table.insert(bags, 5) end
+    local reagentIdx = Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag
+    if reagentIdx and reagentIdx > 4 then table.insert(bags, reagentIdx) end
     return bags
 end
 
@@ -418,8 +513,8 @@ local function GetBagSpaceSummary()
         free = free + f
         table.insert(sizes, tostring(s))
     end
-    local reagentIdx = (Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag) or 5
-    local rSlots = (reagentIdx == 5 and getSlots and getSlots(5)) or 0
+    local reagentIdx = Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag
+    local rSlots = (reagentIdx and getSlots and getSlots(reagentIdx)) or 0
     local rNote = (rSlots > 0) and string.format(" + ReagentBag:%d", rSlots) or " (ReagentBag: NONE)"
     return string.format("%d/%d used, %d free (bags: %s)%s", total - free, total, free, table.concat(sizes, ","), rNote)
 end
@@ -428,6 +523,7 @@ local function ScanBagsDetailed(bagList, deepTooltips)
     local getSlots = C_Container and C_Container.GetContainerNumSlots
     local getLink = C_Container and C_Container.GetContainerItemLink
     local getInfo = C_Container and C_Container.GetContainerItemInfo
+    local playerLevel = (UnitLevel and UnitLevel("player")) or 0
 
     local gearItems = {}
     local specialItems = {}
@@ -446,16 +542,45 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                 local meta = GetItemMeta(link)
                 local stackVendor = (meta.sellPrice or 0) * count
 
-                if meta.quality == 0 then
+                if not meta.name then
+                    if not specialItems[name] then
+                        specialItems[name] = { count = count, note = "Uncached" }
+                    else
+                        specialItems[name].count = specialItems[name].count + count
+                    end
+                elseif meta.quality == 0 then
                     junkCount = junkCount + 1
                     junkCopper = junkCopper + stackVendor
-                elseif meta.equipLoc and meta.equipLoc ~= "" and meta.equipLoc ~= "INVTYPE_BAG" then
+                elseif meta.equipLoc == "INVTYPE_BAG" then
                     local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { details = {} }
-                    local tag = tip.bind or "Unbound"
+                    local noteParts = { "Bag" }
+                    if tip.bind then table.insert(noteParts, tip.bind) end
+                    if stackVendor > 0 then table.insert(noteParts, "vendor:" .. FormatMoney(stackVendor)) end
+                    if not specialItems[name] then
+                        specialItems[name] = { count = count, note = table.concat(noteParts, "; ") }
+                    else
+                        specialItems[name].count = specialItems[name].count + count
+                    end
+                elseif meta.equipLoc and meta.equipLoc ~= "" then
+                    local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { details = {} }
+                    local metaParts = {}
+                    if tip.bind then table.insert(metaParts, tip.bind) end
+                    local slotLabel = meta.equipLoc:gsub("^INVTYPE_", "")
+                    if meta.itemSubType and meta.itemSubType ~= "" then
+                        table.insert(metaParts, meta.itemSubType .. " " .. slotLabel)
+                    else
+                        table.insert(metaParts, slotLabel)
+                    end
+                    table.insert(metaParts, "ilvl:" .. (meta.ilvl or 0))
+                    if meta.reqLevel and meta.reqLevel > playerLevel then
+                        table.insert(metaParts, "req:" .. meta.reqLevel)
+                    end
+                    if stackVendor > 0 then
+                        table.insert(metaParts, "vendor:" .. FormatMoney(stackVendor))
+                    end
                     local detailStr = #tip.details > 0 and (" [" .. table.concat(tip.details, "; ") .. "]") or ""
-                    local vendorStr = stackVendor > 0 and (", vendor:" .. FormatMoney(stackVendor)) or ""
-                    table.insert(gearItems, string.format("%s (%s, ilvl:%d%s)%s",
-                        name, tag, meta.ilvl or 0, vendorStr, detailStr))
+                    table.insert(gearItems, string.format("%s (%s)%s",
+                        name, table.concat(metaParts, ", "), detailStr))
                 else
                     local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { useLines = {} }
                     local isQuest = (tip.bind == "Quest") or (meta.classID == 12) or (meta.itemType == "Quest")
@@ -495,7 +620,8 @@ local function ScanBagsDetailed(bagList, deepTooltips)
     local matsList = {}
     for name, d in pairs(matsMap) do
         local qty = d.count > 1 and (" x" .. d.count) or ""
-        table.insert(matsList, name .. qty .. d.note)
+        local vendorStr = (d.copper and d.copper > 0) and (" (vendor:" .. FormatMoney(d.copper) .. ")") or ""
+        table.insert(matsList, name .. qty .. d.note .. vendorStr)
     end
     table.sort(matsList)
 
@@ -556,16 +682,17 @@ local function GetTrainedSpells()
     return out
 end
 
-local function GetAccountAlts(currentChar)
+local function GetAccountAlts(currentKey)
     local alts = {}
-    for altName, altData in pairs(WarTableDB or {}) do
-        if altName ~= currentChar and type(altData) == "table" and altData.level then
+    for altKey, altData in pairs(WarTableDB or {}) do
+        if altKey ~= currentKey and altKey:sub(1, 1) ~= "_" and type(altData) == "table" and altData.level then
             local aProfs = {}
             for pk, pv in pairs(altData.professions or {}) do table.insert(aProfs, pk .. " " .. pv) end
             table.sort(aProfs)
-            table.insert(alts, string.format("%s (Lvl %d %s, %s%s)",
-                altName, altData.level, altData.class or "?", altData.moneyStr or ((altData.gold or 0) .. "g"),
-                #aProfs > 0 and (", " .. table.concat(aProfs, "/")) or ""))
+            local dateStr = altData.updated and (", " .. altData.updated:sub(1, 10)) or ""
+            table.insert(alts, string.format("%s (Lvl %d %s, %s%s%s)",
+                altKey, altData.level, altData.class or "?", altData.moneyStr or ((altData.gold or 0) .. "g"),
+                #aProfs > 0 and (", " .. table.concat(aProfs, "/")) or "", dateStr))
         end
     end
     table.sort(alts)
@@ -573,22 +700,26 @@ local function GetAccountAlts(currentChar)
 end
 
 local function CollectSnapshot(deepMode, isBankEvent)
-    local name = UnitName("player")
-    if not name or name == "Unknown" then return nil end
+    local charKey, legacyName = GetCharKey()
+    if not charKey then return nil end
 
     WarTableDB = WarTableDB or {}
-    WarTableDB._probe = nil
-    local existing = WarTableDB[name] or {}
+    if not WarTableDB[charKey] and legacyName and legacyName ~= charKey and type(WarTableDB[legacyName]) == "table" then
+        WarTableDB[charKey] = WarTableDB[legacyName]
+        WarTableDB[legacyName] = nil
+    end
+    local existing = WarTableDB[charKey] or {}
 
     if isBankEvent then
-        local bankScanned = SafeCall(function() return ScanBagsDetailed(GetBankBagIndices(), false) end, {})
-        local flatBank = {}
-        for _, v in ipairs(bankScanned.gear or {}) do table.insert(flatBank, v) end
-        for _, v in ipairs(bankScanned.special or {}) do table.insert(flatBank, v) end
-        for _, v in ipairs(bankScanned.mats or {}) do table.insert(flatBank, v) end
-        existing.bank = flatBank
+        local bankScanned = SafeCall(function() return ScanBagsDetailed(GetBankBagIndices(), true) end, {})
+        existing.bank = {
+            gear = bankScanned.gear or {},
+            special = bankScanned.special or {},
+            mats = bankScanned.mats or {},
+            junkSummary = bankScanned.junkSummary,
+        }
         existing.bankUpdated = date("%Y-%m-%d %H:%M")
-        WarTableDB[name] = existing
+        WarTableDB[charKey] = existing
         return existing
     end
 
@@ -603,6 +734,16 @@ local function CollectSnapshot(deepMode, isBankEvent)
     local xpPct = xpMax > 0 and ((xp / xpMax) * 100) or 0
     local copper = GetMoney() or 0
     local playerBags = GetPlayerBagIndices()
+    local quests, numQuests = nil, nil
+    do
+        local ok, q, n = pcall(GetQuests)
+        if ok then
+            quests = q or {}
+            numQuests = n
+        else
+            quests = {}
+        end
+    end
 
     local snap = {
         updated = date("%Y-%m-%d %H:%M"),
@@ -620,14 +761,17 @@ local function CollectSnapshot(deepMode, isBankEvent)
         zone = GetCurrentZone(existing.zone),
         subzone = GetSubZoneText() or "",
         hearthstone = GetBindLocation() or "Unknown",
+        hasMail = (HasNewMail and HasNewMail()) or false,
         stats = SafeCall(GetStats, {}),
         buffs = SafeCall(GetActiveBuffs, {}),
+        weaponEnchants = SafeCall(GetTempWeaponEnchants, {}),
         talents = SafeCall(GetTalents, { picks = {} }),
         professions = SafeCall(GetProfessionsData, {}),
         reputation = SafeCall(GetReputation, {}),
         bagSpace = SafeCall(GetBagSpaceSummary, ""),
         gear = SafeCall(function() return GetGear(deepMode) end, {}),
-        quests = SafeCall(GetQuests, {}),
+        quests = quests,
+        numQuests = numQuests,
         bagsDetailed = deepMode and SafeCall(function() return ScanBagsDetailed(playerBags, true) end, nil) or existing.bagsDetailed,
         currencies = deepMode and SafeCall(GetCurrencies, {}) or (existing.currencies or {}),
         spells = deepMode and SafeCall(GetTrainedSpells, {}) or (existing.spells or {}),
@@ -635,16 +779,32 @@ local function CollectSnapshot(deepMode, isBankEvent)
         bankUpdated = existing.bankUpdated,
     }
 
-    WarTableDB[name] = snap
+    WarTableDB[charKey] = snap
     return snap
 end
 
-local function BuildPromptExport()
-    local charName = UnitName("player") or "Player"
-    local snap = CollectSnapshot(true, false)
+local function HasBankData(bank)
+    if type(bank) ~= "table" then return false end
+    if bank.gear or bank.special or bank.mats or bank.junkSummary then
+        return (bank.gear and #bank.gear > 0)
+            or (bank.special and #bank.special > 0)
+            or (bank.mats and #bank.mats > 0)
+            or (bank.junkSummary ~= nil)
+    end
+    return #bank > 0
+end
+
+local function BuildPromptExport(forceRescan)
+    local charKey, legacyName = GetCharKey()
+    local charName = legacyName or "Player"
+    if forceRescan or not cachedSnap then
+        cachedSnap = CollectSnapshot(true, false)
+    end
+    local snap = cachedSnap
     if not snap then return "Character data not ready yet. Please try again in a moment." end
 
     local mode = MODES[uiState.mode].id
+    local goalId = GOALS[uiState.goal].id
     local goalFull = GOALS[uiState.goal].full
     local isDeep = (DETAILS[uiState.detail].id == "deep")
     local includeCoach = (COACH_MODES[uiState.coach].id == "on")
@@ -662,32 +822,56 @@ local function BuildPromptExport()
     local incAlts       = isDeep or (mode == "economy")
     local incCurrencies = isDeep or (mode == "economy")
 
-    local alts = incAlts and GetAccountAlts(charName) or {}
+    local alts = incAlts and GetAccountAlts(charKey) or {}
     local hasSpells = incSpells and snap.spells and #snap.spells > 0
-    local hasBank   = incBank and snap.bank and #snap.bank > 0
+    local hasBank   = incBank and HasBankData(snap.bank)
     local hasAlts   = incAlts and #alts > 0
 
     local dataLines = {}
     local function addData(s) table.insert(dataLines, s) end
 
-    addData("=== WARTABLE v2.1 EXPORT (WoW: Forever) ===")
-    addData("EXPORT SCOPE: Mode=" .. MODES[uiState.mode].label .. " | Intent=" .. goalFull .. " | Detail=" .. DETAILS[uiState.detail].label)
+    addData("=== WARTABLE v" .. ADDON_VERSION .. " EXPORT (WoW: Forever) ===")
+    addData("EXPORT SCOPE: Mode=" .. MODES[uiState.mode].label .. " | Intent=" .. goalFull .. " | Detail=" .. DETAILS[uiState.detail].label .. (snap.updated and (" | Snapshot=" .. snap.updated) or ""))
     local restedPct = (snap.xpMax and snap.xpMax > 0) and math.floor((snap.rested / snap.xpMax) * 100 + 0.5) or 0
     addData(string.format("CHAR: %s | Lvl %d %s %s (%s) | Money: %s",
         charName, snap.level, snap.race, snap.class, snap.faction, snap.moneyStr or (snap.gold .. "g")))
     addData(string.format("XP: %d/%d (%.0f%%) | Rested: %d (%d%% of a lvl)",
         snap.xpRaw or 0, snap.xpMax or 0, (snap.xpMax and snap.xpMax > 0) and ((snap.xpRaw / snap.xpMax) * 100) or 0, snap.rested or 0, restedPct))
-    addData(string.format("LOC: %s%s | Hearth: %s",
-        snap.zone, (snap.subzone ~= "" and (" (" .. snap.subzone .. ")") or ""), snap.hearthstone))
+    local mailNote = (snap.hasMail and (isDeep or mode ~= "gear")) and " | Mail: UNREAD" or ""
+    addData(string.format("LOC: %s%s | Hearth: %s%s",
+        snap.zone, (snap.subzone ~= "" and (" (" .. snap.subzone .. ")") or ""), snap.hearthstone, mailNote))
     addData("ACTIVE BUFFS: " .. ((snap.buffs and #snap.buffs > 0) and table.concat(snap.buffs, ", ") or "NONE"))
+    if snap.weaponEnchants and #snap.weaponEnchants > 0 then
+        addData("WEAPON ENCHANTS: " .. table.concat(snap.weaponEnchants, ", "))
+    end
 
     local st = snap.stats or {}
-    addData(string.format("STATS (Read in %s): HP %d | Mana %d | Armor %d | STR %d | AGI %d | STA %d | INT %d | SPI %d | AP %d | SP %d | Heal %d | MeleeCrit %s | SpellCrit %s | Haste %s%s",
-        st.Form or "Default", st.HP or 0, st.Mana or 0, st.Armor or 0,
-        st.STR or 0, st.AGI or 0, st.STA or 0, st.INT or 0, st.SPI or 0,
-        st.AP or 0, st.SP or 0, st.Heal or 0,
-        st.MeleeCrit or "0%", st.SpellCrit or "0%", st.Haste or "0%",
-        st.MP5_Cast and (" | CastMP5 " .. st.MP5_Cast) or ""))
+    local statParts = {
+        "HP " .. (st.HP or 0),
+    }
+    if (st.Mana or 0) > 0 then table.insert(statParts, "Mana " .. st.Mana) end
+    table.insert(statParts, "Armor " .. (st.Armor or 0))
+    table.insert(statParts, "STR " .. (st.STR or 0))
+    table.insert(statParts, "AGI " .. (st.AGI or 0))
+    table.insert(statParts, "STA " .. (st.STA or 0))
+    table.insert(statParts, "INT " .. (st.INT or 0))
+    table.insert(statParts, "SPI " .. (st.SPI or 0))
+    table.insert(statParts, "AP " .. (st.AP or 0))
+    if st.RAP then table.insert(statParts, "RAP " .. st.RAP) end
+    if (st.Mana or 0) > 0 or (st.SP or 0) > 0 then table.insert(statParts, "SP " .. (st.SP or 0)) end
+    if (st.Mana or 0) > 0 or (st.Heal or 0) > 0 then table.insert(statParts, "Heal " .. (st.Heal or 0)) end
+    table.insert(statParts, "MeleeCrit " .. (st.MeleeCrit or "0%"))
+    if st.RAP and st.RangedCrit then table.insert(statParts, "RangedCrit " .. st.RangedCrit) end
+    if (st.Mana or 0) > 0 or (st.SP or 0) > 0 then table.insert(statParts, "SpellCrit " .. (st.SpellCrit or "0%")) end
+    table.insert(statParts, "Haste " .. (st.Haste or "0%"))
+    if goalId == "tank" or isDeep then
+        if st.Dodge then table.insert(statParts, "Dodge " .. st.Dodge) end
+        if st.Parry then table.insert(statParts, "Parry " .. st.Parry) end
+        if st.Block then table.insert(statParts, "Block " .. st.Block) end
+    end
+    if st.MP5_Out then table.insert(statParts, "OutMP5 " .. st.MP5_Out) end
+    if st.MP5_Cast then table.insert(statParts, "CastMP5 " .. st.MP5_Cast) end
+    addData(string.format("STATS (Read in %s): %s", st.Form or "Default", table.concat(statParts, " | ")))
 
     if incTalents then
         local tPicks = (snap.talents and snap.talents.picks) or {}
@@ -718,9 +902,35 @@ local function BuildPromptExport()
     end
 
     if incQuests then
+        local qList = snap.quests or {}
+        local qCount = snap.numQuests or #qList
+        local hiddenNote = (snap.numQuests and snap.numQuests > #qList) and " (some headers collapsed)" or ""
         addData("")
-        addData(string.format("ACTIVE QUESTS (%d):", #(snap.quests or {})))
-        for _, q in ipairs(snap.quests or {}) do addData("  - " .. q) end
+        addData(string.format("ACTIVE QUESTS (%d/%d)%s:", qCount, QUEST_LOG_CAP, hiddenNote))
+        local grouped = {}
+        local headerOrder = {}
+        local legacy = {}
+        for _, q in ipairs(qList) do
+            if type(q) == "table" and q.header and q.text then
+                if not grouped[q.header] then
+                    grouped[q.header] = {}
+                    table.insert(headerOrder, q.header)
+                end
+                table.insert(grouped[q.header], q.text)
+            else
+                table.insert(legacy, tostring(q))
+            end
+        end
+        table.sort(headerOrder)
+        for _, h in ipairs(headerOrder) do
+            addData("  [" .. h .. "]")
+            for _, text in ipairs(grouped[h]) do
+                addData("    - " .. text)
+            end
+        end
+        for _, text in ipairs(legacy) do
+            addData("  - " .. text)
+        end
     end
 
     addData("")
@@ -732,7 +942,7 @@ local function BuildPromptExport()
         for _, g in ipairs(bd.gear) do addData("    * " .. g) end
     end
     if incBagSpecial and bd.special and #bd.special > 0 then
-        addData("  [Quest / Usable / Crates]:")
+        addData("  [Quest / Usable / Crates / Bags]:")
         for _, s in ipairs(bd.special) do addData("    * " .. s) end
     end
     if incBagMats and bd.mats and #bd.mats > 0 then
@@ -745,7 +955,24 @@ local function BuildPromptExport()
     end
     if hasBank then
         addData("")
-        addData(string.format("CACHED BANK (updated %s): %s", snap.bankUpdated or "?", table.concat(snap.bank, ", ")))
+        local b = snap.bank
+        if b.gear or b.special or b.mats or b.junkSummary then
+            addData(string.format("CACHED BANK (updated %s):", snap.bankUpdated or "?"))
+            if b.junkSummary then addData("  [Grey Trash]: " .. b.junkSummary) end
+            if b.gear and #b.gear > 0 then
+                addData("  [Gear]:")
+                for _, g in ipairs(b.gear) do addData("    * " .. g) end
+            end
+            if b.special and #b.special > 0 then
+                addData("  [Quest / Usable / Crates / Bags]:")
+                for _, s in ipairs(b.special) do addData("    * " .. s) end
+            end
+            if b.mats and #b.mats > 0 then
+                addData("  [Consumables & Materials]: " .. table.concat(b.mats, ", "))
+            end
+        else
+            addData(string.format("CACHED BANK (updated %s): %s", snap.bankUpdated or "?", table.concat(b, ", ")))
+        end
     elseif incBank then
         addData("")
         addData("CACHED BANK: Not scanned yet (open your bank in-game once to cache it).")
@@ -786,7 +1013,13 @@ local function BuildPromptExport()
     if mode == "gear" then
         addPrompt("3. FOCUS (Gear & Spec Audit): (a) Evaluate talent synergy & next 5 talent points for " .. goalFull .. ", (b) Compare EQUIPPED GEAR vs Equippable Gear in Bags slot-by-slot using the exported tooltip stats, (c) Flag empty/lagging slots and the easiest Forever quest/dungeon/reputation upgrades near level " .. snap.level .. ".")
     elseif mode == "economy" then
-        addPrompt("3. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund level 40 mount & core training, (b) Check bag & Reagent Bag upgrade priority, (c) Flag profession bottlenecks relative to level " .. snap.level .. ".")
+        local goldGoal = "level 40 Apprentice Riding & core training"
+        if snap.level >= 60 then
+            goldGoal = "endgame consumables, enchants, upgrades & alt funding"
+        elseif snap.level >= 40 then
+            goldGoal = "level 60 Journeyman Riding / epic mount & core training"
+        end
+        addPrompt("3. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. ", (b) Check bag & Reagent Bag upgrade priority, (c) Flag profession bottlenecks relative to level " .. snap.level .. ".")
     else
         addPrompt("3. FOCUS (Session Briefing): Deliver 4 concise sections: (1) Best Immediate XP Move & Route (rate High/Med/Low value weighing Rested XP & quest cluster density vs travel time; apply 'all quests once at mid-level' for dungeons), (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks), (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. ", (4) Gold & Profession Discipline.")
     end
@@ -799,7 +1032,7 @@ local function BuildPromptExport()
     return table.concat(promptLines, "\n") .. "\n" .. table.concat(dataLines, "\n")
 end
 
-local function RefreshExportUI()
+local function RefreshExportUI(forceRescan)
     if not uiFrame then return end
     local coachOn = (COACH_MODES[uiState.coach].id == "on")
 
@@ -810,7 +1043,7 @@ local function RefreshExportUI()
     uiFrame.btnLang:SetText("Lang: " .. LANGS[uiState.lang].label)
     uiFrame.btnLang:SetAlpha(coachOn and 1.0 or 0.45)
 
-    local text = BuildPromptExport()
+    local text = BuildPromptExport(forceRescan)
     uiFrame.editBox:SetText(text)
     uiFrame.editBox:HighlightText()
     uiFrame.editBox:SetFocus()
@@ -851,11 +1084,12 @@ end
 local function ToggleWarTableUI()
     if not uiFrame then
         local f = CreateFrame("Frame", "WarTableExportFrame", UIParent)
-	f:Hide()
+        f:Hide()
         f:SetSize(720, 520)
         f:SetPoint("CENTER")
         f:SetFrameStrata("DIALOG")
         f:SetMovable(true)
+        f:SetClampedToScreen(true)
         f:EnableMouse(true)
         f:RegisterForDrag("LeftButton")
         f:SetScript("OnDragStart", f.StartMoving)
@@ -881,7 +1115,8 @@ local function ToggleWarTableUI()
 
         f.btnMode = CreateCycleButton(f, 160, 12, -40, function()
             uiState.mode = (uiState.mode % #MODES) + 1
-            RefreshExportUI()
+            SaveUIState()
+            RefreshExportUI(false)
         end, function()
             local m = MODES[uiState.mode]
             return "Export Mode: " .. m.label, m.tip
@@ -889,7 +1124,8 @@ local function ToggleWarTableUI()
 
         f.btnGoal = CreateCycleButton(f, 150, 178, -40, function()
             uiState.goal = (uiState.goal % #GOALS) + 1
-            RefreshExportUI()
+            SaveUIState()
+            RefreshExportUI(false)
         end, function()
             local g = GOALS[uiState.goal]
             return "Spec / Role Goal: " .. g.full, g.tip
@@ -897,7 +1133,8 @@ local function ToggleWarTableUI()
 
         f.btnDetail = CreateCycleButton(f, 130, 334, -40, function()
             uiState.detail = (uiState.detail % #DETAILS) + 1
-            RefreshExportUI()
+            SaveUIState()
+            RefreshExportUI(false)
         end, function()
             local d = DETAILS[uiState.detail]
             return "Data Detail: " .. d.label, d.tip
@@ -905,7 +1142,8 @@ local function ToggleWarTableUI()
 
         f.btnCoach = CreateCycleButton(f, 132, 470, -40, function()
             uiState.coach = (uiState.coach % #COACH_MODES) + 1
-            RefreshExportUI()
+            SaveUIState()
+            RefreshExportUI(false)
         end, function()
             local c = COACH_MODES[uiState.coach]
             return "AI Coach Prompt: " .. c.label, c.tip
@@ -913,7 +1151,8 @@ local function ToggleWarTableUI()
 
         f.btnLang = CreateCycleButton(f, 100, 608, -40, function()
             uiState.lang = (uiState.lang % #LANGS) + 1
-            RefreshExportUI()
+            SaveUIState()
+            RefreshExportUI(false)
         end, function()
             local l = LANGS[uiState.lang]
             return "Reply Language: " .. l.label, l.tip
@@ -931,6 +1170,7 @@ local function ToggleWarTableUI()
         local eb = CreateFrame("EditBox", nil, sf)
         eb:SetMultiLine(true)
         eb:SetAutoFocus(false)
+        eb:SetMaxLetters(0)
         eb:SetFontObject(ChatFontNormal)
         eb:SetWidth(655)
         eb:SetScript("OnEscapePressed", function() f:Hide() end)
@@ -946,7 +1186,7 @@ local function ToggleWarTableUI()
         refreshBtn:SetSize(145, 24)
         refreshBtn:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -12, 10)
         refreshBtn:SetText("Re-scan & Select All")
-        refreshBtn:SetScript("OnClick", RefreshExportUI)
+        refreshBtn:SetScript("OnClick", function() RefreshExportUI(true) end)
 
         local status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         status:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 16)
@@ -960,7 +1200,7 @@ local function ToggleWarTableUI()
         uiFrame:Hide()
     else
         uiFrame:Show()
-        RefreshExportUI()
+        RefreshExportUI(true)
     end
 end
 
@@ -970,9 +1210,27 @@ end
 
 frame:SetScript("OnEvent", function(_, event)
     if event == "BANKFRAME_OPENED" then
+        bankOpen = true
         CollectSnapshot(false, true)
         print("|cff00ff88WarTable:|r Bank contents cached.")
+    elseif event == "BANKFRAME_CLOSED" then
+        bankOpen = false
+    elseif event == "BAG_UPDATE_DELAYED" then
+        if bankOpen and not bankSavePending then
+            if C_Timer and C_Timer.After then
+                bankSavePending = true
+                C_Timer.After(0.5, function()
+                    bankSavePending = false
+                    if bankOpen then
+                        CollectSnapshot(false, true)
+                    end
+                end)
+            else
+                CollectSnapshot(false, true)
+            end
+        end
     elseif event == "PLAYER_ENTERING_WORLD" then
+        LoadUIState()
         if C_Timer and C_Timer.After then
             C_Timer.After(3, function() CollectSnapshot(false, false) end)
         else
@@ -993,6 +1251,20 @@ SlashCmdList["WARTABLE"] = function(msg)
     if cmd == "save" then
         CollectSnapshot(true, false)
         print("|cff00ff88WarTable:|r Snapshot saved to WarTableDB (/reload writes to disk).")
+    elseif cmd == "reset" then
+        if uiFrame then
+            uiFrame:ClearAllPoints()
+            uiFrame:SetPoint("CENTER")
+            print("|cff00ff88WarTable:|r Window position reset.")
+        else
+            print("|cff00ff88WarTable:|r Window has not been opened yet.")
+        end
+    elseif cmd == "help" then
+        print("|cff00ff88WarTable v" .. ADDON_VERSION .. " commands:|r")
+        print("  /wartable — Toggle the export window")
+        print("  /wartable save — Save a full snapshot to WarTableDB")
+        print("  /wartable reset — Re-center the export window")
+        print("  /wartable help — Show this help message")
     else
         ToggleWarTableUI()
     end

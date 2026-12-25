@@ -5,6 +5,32 @@ All notable changes to **WarTable** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-25
+
+### Fixed
+- Fixed undefined `spellID` in `GetTalents()` (`C_Spell.GetSpellName(def.spellID)`).
+- Updated export header to read the addon version dynamically (`C_AddOns.GetAddOnMetadata`, fallback `1.0.1`) instead of hardcoded `v2.1`.
+- Fixed bank caching missing deposits/withdrawals while the bank is open (`BANKFRAME_CLOSED` + debounced `BAG_UPDATE_DELAYED`).
+- Fixed bank scans labeling Soulbound items as `Unbound` by scanning tooltips and omitting the bind tag when unknown.
+- Preserved structured bank data (`gear`, `special`, `mats`, `junkSummary`) instead of flattening everything into one line (backwards-compatible with `1.0.0` caches).
+- Fixed `matsMap` vendor values being tracked but omitted from exported consumables/materials.
+- Fixed `Account Bound` / `Warbound` items being collapsed into `Soulbound`.
+- Fixed unequipped bags (`INVTYPE_BAG`) and uncached items (`GetItemInfo` returning `nil`) being silently dumped into materials.
+- Fixed `GetBagSpaceSummary()` and `GetPlayerBagIndices()` hardcoding `ReagentBag == 5`.
+- Fixed `Bags & Gold` prompt always saying `level 40 mount` regardless of level; now adapts for `< 40` (Apprentice Riding), `40-59` (Journeyman Riding / epic mount), and `60`.
+- Keyed `WarTableDB` by `Name-Realm` (using `GetNormalizedRealmName()` / `GetRealmName()`) with automatic migration from `1.0.0` name-only entries to prevent cross-realm collisions.
+- Fixed `GetActiveBuffs()` falling through to `C_UnitAuras.GetAuraDataByIndex` when `GetBuffDataByIndex` returns `nil` at the end of the buff list.
+- Fixed tab indentation on `f:Hide()` in `ToggleWarTableUI()`.
+
+### Improved
+- Grouped `ACTIVE QUESTS` by zone header (backwards-compatible with `1.0.0` string entries), displayed `X/40` quest cap for *WoW: Forever*, added `[FAILED]` (`C_QuestLog.IsFailed`), `C_QuestLog.ReadyForTurnIn`, and a collapsed-header note when visible count < total.
+- Added `reqLevel` (when above player level), armor/weapon subtype, and slot label to equippable bag gear.
+- Added `OutMP5` (`GetManaRegen` base regen), `RAP`, `RangedCrit` (when `RAP > 0`), `Dodge`/`Parry`/`Block` (in `Tank` goal or `Deep`), temporary weapon enchants (`GetWeaponEnchantInfo`), unread mail indicator (`HasNewMail`), snapshot timestamp, and alt last-updated dates.
+- Hid zero `Mana`/`SP`/`Heal`/`SpellCrit` fields for non-mana classes.
+- Cached the snapshot while the export window is open so cycling UI buttons is instant (re-scans on window open and on `Re-scan & Select All`).
+- Persisted UI button selections across sessions in `WarTableDB._settings`.
+- Clamped the export frame to the screen (`SetClampedToScreen(true)`), explicitly set `SetMaxLetters(0)` on the edit box, and added `/wartable reset` and `/wartable help`.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added
