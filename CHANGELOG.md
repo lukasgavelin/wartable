@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `GetBagSpaceSummary()` and `GetPlayerBagIndices()` hardcoding `ReagentBag == 5`.
 - Fixed `Bags & Gold` prompt always saying `level 40 mount` regardless of level; now adapts for `< 40` (Apprentice Riding), `40-59` (Journeyman Riding / epic mount), and `60`.
 - Keyed `WarTableDB` by `Name-Realm` (using `GetNormalizedRealmName()` / `GetRealmName()`) with automatic migration from `1.0.0` name-only entries to prevent cross-realm collisions.
+- Fixed `INVTYPE_NON_EQUIP_IGNORE` / `INVTYPE_NON_EQUIP` items (herbs, cloth, food, potions, quest items, crates, Hearthstone) being misclassified under `[Equippable Gear in Bags]` instead of `[Quest / Usable / Crates / Bags]` and `[Consumables & Materials]` (also properly merges duplicate stacks and vendor values).
+- Preserved `This Item Begins a Quest` (e.g. `Craftsman's Writ`) and `Locked` (e.g. `Iron Lockbox`) items with their tooltip notes under `[Quest / Usable / Crates / Bags]`.
+- Cleaned WoW pluralization escape sequences (e.g. `|4Min:Min;`, `|4Sec:Sec;`) in `CleanText()`.
+- Fixed button hover tooltips not updating in real time when clicking a cycle button while hovered.
+- Limited `RAP` / `RangedCrit` collection and export to characters with a ranged weapon (`INVTYPE_RANGED`, `INVTYPE_RANGEDRIGHT`, or `INVTYPE_THROWN`) instead of relics/empty ranged slots.
+- Preserved `(req:N)` on consumables/materials when `reqLevel > playerLevel` (e.g. level 40 food on a level 30 character).
 - Fixed `GetActiveBuffs()` falling through to `C_UnitAuras.GetAuraDataByIndex` when `GetBuffDataByIndex` returns `nil` at the end of the buff list.
 - Fixed tab indentation on `f:Hide()` in `ToggleWarTableUI()`.
 

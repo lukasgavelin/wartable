@@ -99,6 +99,11 @@ end
 local function CleanText(s)
     if not s or s == "" then return "" end
     s = s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|T.-|t", "")
+    s = s:gsub("(%d+%s*)|4([^:;]+):([^;]+);", function(num, sing, plur)
+        local n = tonumber(num:match("%d+"))
+        return num .. ((n == 1) and sing or plur)
+    end)
+    s = s:gsub("|4([^:;]+):[^;]+;", "%1")
     s = s:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
     return s
 end
@@ -130,7 +135,7 @@ local function GetCurrentZone(existingZone)
 end
 
 local function ParseTooltipData(tip)
-    local info = { bind = nil, details = {}, useLines = {} }
+    local info = { bind = nil, details = {}, useLines = {}, startsQuest = false, locked = false }
     if not tip or not tip.lines then return info end
 
     for i = 2, #tip.lines do
@@ -160,6 +165,8 @@ local function ParseTooltipData(tip)
                 table.insert(info.useLines, combined)
                 table.insert(info.details, combined)
             else
+                if low:find("begins a quest") then info.startsQuest = true end
+                if low == "locked" then info.locked = true end
                 table.insert(info.details, combined)
             end
         end
@@ -233,9 +240,14 @@ local function GetStats()
     local apBase, apPos, apNeg = UnitAttackPower("player")
     if apBase then stats.AP = (apBase or 0) + (apPos or 0) + (apNeg or 0) end
     if UnitRangedAttackPower then
-        local rBase, rPos, rNeg = UnitRangedAttackPower("player")
-        local rap = (rBase or 0) + (rPos or 0) + (rNeg or 0)
-        if rap > 0 then stats.RAP = rap end
+        local rangedLink = GetInventoryItemLink and GetInventoryItemLink("player", 18)
+        local rMeta = rangedLink and GetItemMeta(rangedLink)
+        local rLoc = rMeta and rMeta.equipLoc or ""
+        if rLoc == "INVTYPE_RANGED" or rLoc == "INVTYPE_RANGEDRIGHT" or rLoc == "INVTYPE_THROWN" then
+            local rBase, rPos, rNeg = UnitRangedAttackPower("player")
+            local rap = (rBase or 0) + (rPos or 0) + (rNeg or 0)
+            if rap > 0 then stats.RAP = rap end
+        end
     end
     if GetSpellBonusDamage then
         local maxSP = 0
@@ -561,7 +573,7 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                     else
                         specialItems[name].count = specialItems[name].count + count
                     end
-                elseif meta.equipLoc and meta.equipLoc ~= "" then
+                elseif meta.equipLoc and meta.equipLoc ~= "" and meta.equipLoc ~= "INVTYPE_NON_EQUIP_IGNORE" and meta.equipLoc ~= "INVTYPE_NON_EQUIP" then
                     local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { details = {} }
                     local metaParts = {}
                     if tip.bind then table.insert(metaParts, tip.bind) end
@@ -582,13 +594,20 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                     table.insert(gearItems, string.format("%s (%s)%s",
                         name, table.concat(metaParts, ", "), detailStr))
                 else
-                    local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { useLines = {} }
-                    local isQuest = (tip.bind == "Quest") or (meta.classID == 12) or (meta.itemType == "Quest")
-                    if isQuest or (#tip.useLines > 0 and meta.classID ~= 0) then
+                    local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { useLines = {}, details = {} }
+                    local isQuest = (tip.bind == "Quest") or tip.startsQuest or (meta.classID == 12) or (meta.itemType == "Quest")
+                    if isQuest or tip.locked or (#tip.useLines > 0 and meta.classID ~= 0) then
                         if not specialItems[name] then
                             local noteParts = {}
                             if tip.bind then table.insert(noteParts, tip.bind) end
-                            for _, u in ipairs(tip.useLines) do table.insert(noteParts, u) end
+                            if tip.locked or tip.startsQuest then
+                                for _, d in ipairs(tip.details) do table.insert(noteParts, d) end
+                            else
+                                for _, u in ipairs(tip.useLines) do table.insert(noteParts, u) end
+                            end
+                            if meta.reqLevel and meta.reqLevel > playerLevel then
+                                table.insert(noteParts, "req:" .. meta.reqLevel)
+                            end
                             specialItems[name] = { count = count, note = table.concat(noteParts, "; ") }
                         else
                             specialItems[name].count = specialItems[name].count + count
@@ -596,7 +615,8 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                     else
                         if not matsMap[name] then
                             local useNote = (#tip.useLines > 0) and (" [" .. table.concat(tip.useLines, "; ") .. "]") or ""
-                            matsMap[name] = { count = count, copper = stackVendor, note = useNote }
+                            local reqStr = (meta.reqLevel and meta.reqLevel > playerLevel) and (" (req:" .. meta.reqLevel .. ")") or ""
+                            matsMap[name] = { count = count, copper = stackVendor, note = reqStr .. useNote }
                         else
                             matsMap[name].count = matsMap[name].count + count
                             matsMap[name].copper = matsMap[name].copper + stackVendor
@@ -1062,18 +1082,25 @@ local function CreateCycleButton(parent, width, x, y, onClick, getTooltipFn)
         fs:SetWidth(width - 14)
         fs:SetWordWrap(false)
     end
-    btn:SetScript("OnClick", onClick)
+    local function ShowTooltip(self)
+        if not getTooltipFn then return end
+        local title, body = getTooltipFn()
+        if title and GameTooltip then
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(title, 0, 1, 0.55)
+            if body then GameTooltip:AddLine(body, 1, 1, 1, true) end
+            GameTooltip:AddLine("Click to cycle", 0.6, 0.6, 0.6)
+            GameTooltip:Show()
+        end
+    end
+    btn:SetScript("OnClick", function(self)
+        onClick(self)
+        if GameTooltip and GameTooltip:IsOwned(self) then
+            ShowTooltip(self)
+        end
+    end)
     if getTooltipFn then
-        btn:SetScript("OnEnter", function(self)
-            local title, body = getTooltipFn()
-            if title and GameTooltip then
-                GameTooltip:SetOwner(self, "ANCHOR_TOP")
-                GameTooltip:AddLine(title, 0, 1, 0.55)
-                if body then GameTooltip:AddLine(body, 1, 1, 1, true) end
-                GameTooltip:AddLine("Click to cycle", 0.6, 0.6, 0.6)
-                GameTooltip:Show()
-            end
-        end)
+        btn:SetScript("OnEnter", ShowTooltip)
         btn:SetScript("OnLeave", function()
             if GameTooltip then GameTooltip:Hide() end
         end)
