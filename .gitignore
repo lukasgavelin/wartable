@@ -1,0 +1,19 @@
+# Release / packaging outputs
+.release/
+dist/
+build/
+*.zip
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# WoW SavedVariables / local test artifacts
+SavedVariables/
+*.bak

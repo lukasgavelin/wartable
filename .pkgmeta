@@ -1,0 +1,10 @@
+package-as: WarTable
+enable-nolib-creation: no
+
+ignore:
+  - .github
+  - .gitattributes
+  - .gitignore
+  - assets
+  - README.md
+  - CHANGELOG.md

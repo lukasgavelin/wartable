@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: WarTable - AI Character & Leveling Coach
+## Notes: Self-prompting character, gear, and bag exporter for AI coaching (/wartable)
+## Author: WarTable
+## Version: 1.0.0
+## SavedVariables: WarTableDB
+## AddonCompartmentFunc: WarTable_OnAddonCompartmentClick
+
+WarTable.lua
