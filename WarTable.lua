@@ -174,6 +174,39 @@ local function ParseTooltipData(tip)
     return info
 end
 
+local function CompactTooltipForStandard(line)
+    if not line or type(line) ~= "string" then return line end
+    local prefix, bracket, suffix = line:match("^(.-)%[(.*)%](.*)$")
+    if not bracket then return line end
+
+    local parts = {}
+    for seg in bracket:gmatch("([^;]+)") do
+        table.insert(parts, (seg:gsub("^%s+", ""):gsub("%s+$", "")))
+    end
+
+    local out = {}
+    local skipPieces = 0
+    for _, seg in ipairs(parts) do
+        if skipPieces > 0 then
+            if seg:find("^%(%d+%) Set:") or seg:find("^Requires ") or seg:find("^Classes:")
+                or seg:find("^Use:") or seg:find("^Equip:") or seg:find("^Chance on hit:") then
+                skipPieces = 0
+                table.insert(out, seg)
+            else
+                skipPieces = skipPieces - 1
+            end
+        else
+            table.insert(out, seg)
+            local _, total = seg:match("^.+ %((%d+)/(%d+)%)$")
+            if total then
+                skipPieces = tonumber(total) or 0
+            end
+        end
+    end
+
+    return prefix .. "[" .. table.concat(out, "; ") .. "]" .. suffix
+end
+
 local function GetTooltipForInventory(slotId)
     if C_TooltipInfo and C_TooltipInfo.GetInventoryItem then
         local ok, tip = pcall(C_TooltipInfo.GetInventoryItem, "player", slotId)
@@ -596,7 +629,8 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                 else
                     local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { useLines = {}, details = {} }
                     local isQuest = (tip.bind == "Quest") or tip.startsQuest or (meta.classID == 12) or (meta.itemType == "Quest")
-                    if isQuest or tip.locked or (#tip.useLines > 0 and meta.classID ~= 0) then
+                    local isCrate = name:find("^Waylaid Crate") or name:find("^Sealed .*Crate")
+                    if isQuest or isCrate or tip.locked or (#tip.useLines > 0 and meta.classID ~= 0) then
                         if not specialItems[name] then
                             local noteParts = {}
                             if tip.bind then table.insert(noteParts, tip.bind) end
@@ -615,8 +649,15 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                     else
                         if not matsMap[name] then
                             local useNote = (#tip.useLines > 0) and (" [" .. table.concat(tip.useLines, "; ") .. "]") or ""
-                            local reqStr = (meta.reqLevel and meta.reqLevel > playerLevel) and (" (req:" .. meta.reqLevel .. ")") or ""
-                            matsMap[name] = { count = count, copper = stackVendor, note = reqStr .. useNote }
+                            local metaTags = {}
+                            if tip.bind == "Soulbound" or tip.bind == "Account Bound" then
+                                table.insert(metaTags, tip.bind)
+                            end
+                            if meta.reqLevel and meta.reqLevel > playerLevel then
+                                table.insert(metaTags, "req:" .. meta.reqLevel)
+                            end
+                            local metaStr = (#metaTags > 0) and (" (" .. table.concat(metaTags, ", ") .. ")") or ""
+                            matsMap[name] = { count = count, copper = stackVendor, note = metaStr .. useNote }
                         else
                             matsMap[name].count = matsMap[name].count + count
                             matsMap[name].copper = matsMap[name].copper + stackVendor
@@ -917,7 +958,9 @@ local function BuildPromptExport(forceRescan)
         addData("EQUIPPED GEAR:")
         local slotOrder = { "Head","Neck","Shoulder","Back","Chest","Wrist","Hands","Waist","Legs","Feet","Finger1","Finger2","Trinket1","Trinket2","MainHand","OffHand","Ranged" }
         for _, sl in ipairs(slotOrder) do
-            addData("  " .. sl .. ": " .. ((snap.gear and snap.gear[sl]) or "EMPTY"))
+            local line = (snap.gear and snap.gear[sl]) or "EMPTY"
+            if not isDeep then line = CompactTooltipForStandard(line) end
+            addData("  " .. sl .. ": " .. line)
         end
     end
 
@@ -959,7 +1002,9 @@ local function BuildPromptExport(forceRescan)
     if incBagMats and bd.junkSummary then addData("  [Grey Trash]: " .. bd.junkSummary) end
     if incBagGear and bd.gear and #bd.gear > 0 then
         addData("  [Equippable Gear in Bags]:")
-        for _, g in ipairs(bd.gear) do addData("    * " .. g) end
+        for _, g in ipairs(bd.gear) do
+            addData("    * " .. (isDeep and g or CompactTooltipForStandard(g)))
+        end
     end
     if incBagSpecial and bd.special and #bd.special > 0 then
         addData("  [Quest / Usable / Crates / Bags]:")

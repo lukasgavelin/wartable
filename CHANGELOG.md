@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed tab indentation on `f:Hide()` in `ToggleWarTableUI()`.
 
 ### Improved
+- Routed `Waylaid Crate` and `Sealed ... Crate` items into `[Quest / Usable / Crates / Bags]` instead of `[Consumables & Materials]`.
+- Preserved `Soulbound` and `Account Bound` tags on consumables/materials (combined cleanly with `req:N` when above player level).
+- Trimmed redundant item-set piece name lists in `Detail: Standard` mode (keeping set counts and `(N) Set:` bonuses intact; full lists remain in `Detail: Deep`).
 - Grouped `ACTIVE QUESTS` by zone header (backwards-compatible with `1.0.0` string entries), displayed `X/40` quest cap for *WoW: Forever*, added `[FAILED]` (`C_QuestLog.IsFailed`), `C_QuestLog.ReadyForTurnIn`, and a collapsed-header note when visible count < total.
 - Added `reqLevel` (when above player level), armor/weapon subtype, and slot label to equippable bag gear.
 - Added `OutMP5` (`GetManaRegen` base regen), `RAP`, `RangedCrit` (when `RAP > 0`), `Dodge`/`Parry`/`Block` (in `Tank` goal or `Deep`), temporary weapon enchants (`GetWeaponEnchantInfo`), unread mail indicator (`HasNewMail`), snapshot timestamp, and alt last-updated dates.
