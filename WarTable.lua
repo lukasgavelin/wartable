@@ -1,22 +1,38 @@
 local ADDON_NAME = ...
-local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.0.1"
+local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.0"
 
 local QUEST_LOG_CAP = 40
 
 local frame = CreateFrame("Frame")
-frame:RegisterEvent("PLAYER_ENTERING_WORLD")
-frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
-frame:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
-frame:RegisterEvent("PLAYER_LEVEL_UP")
-frame:RegisterEvent("BANKFRAME_OPENED")
-frame:RegisterEvent("BANKFRAME_CLOSED")
-frame:RegisterEvent("BAG_UPDATE_DELAYED")
+local function SafeRegisterEvent(ev)
+    pcall(frame.RegisterEvent, frame, ev)
+end
+
+SafeRegisterEvent("PLAYER_ENTERING_WORLD")
+SafeRegisterEvent("ZONE_CHANGED_NEW_AREA")
+SafeRegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+SafeRegisterEvent("PLAYER_LEVEL_UP")
+SafeRegisterEvent("BANKFRAME_OPENED")
+SafeRegisterEvent("BANKFRAME_CLOSED")
+SafeRegisterEvent("BAG_UPDATE_DELAYED")
+SafeRegisterEvent("TRADE_SKILL_SHOW")
+SafeRegisterEvent("TRADE_SKILL_LIST_UPDATE")
+SafeRegisterEvent("TAXIMAP_OPENED")
+SafeRegisterEvent("TRAINER_SHOW")
+SafeRegisterEvent("TRAINER_UPDATE")
+SafeRegisterEvent("MAIL_SHOW")
+SafeRegisterEvent("MAIL_INBOX_UPDATE")
+SafeRegisterEvent("MAIL_CLOSED")
 
 local lastBgSave = 0
 local uiFrame = nil
 local cachedSnap = nil
 local bankOpen = false
 local bankSavePending = false
+local recipeSavePending = false
+local trainerSavePending = false
+local mailSavePending = false
+local mailOpen = false
 
 local MODES = {
     { id = "briefing", label = "Briefing",    tip = "Full session plan: best XP route, missed Forever buffs, gear swaps, and gold priorities." },
@@ -38,7 +54,7 @@ local DETAILS = {
 }
 
 local COACH_MODES = {
-    { id = "on",  label = "Included",  tip = "Prepends tailored WoW: Forever AI instructions matching the exported sections." },
+    { id = "on",  label = "Included",  tip = "Prepends tailored WoW: Forever AI instructions (best pasted into an AI chat with web search enabled)." },
     { id = "raw", label = "Data Only", tip = "Exports clean character data only (ideal if you use your own custom GPT or saved AI skill)." },
 }
 
@@ -134,8 +150,24 @@ local function GetCurrentZone(existingZone)
     return z
 end
 
+local function IsRedColor(col)
+    if type(col) ~= "table" then return false end
+    local r, g, b = col.r, col.g, col.b
+    if type(r) ~= "number" or type(g) ~= "number" or type(b) ~= "number" then return false end
+    return r >= 0.8 and g <= 0.35 and b <= 0.35
+end
+
 local function ParseTooltipData(tip)
-    local info = { bind = nil, details = {}, useLines = {}, startsQuest = false, locked = false }
+    local info = {
+        bind = nil,
+        details = {},
+        useLines = {},
+        reqLines = {},
+        unmetLines = {},
+        startsQuest = false,
+        locked = false,
+        alreadyKnown = false,
+    }
     if not tip or not tip.lines then return info end
 
     for i = 2, #tip.lines do
@@ -149,6 +181,7 @@ local function ParseTooltipData(tip)
 
         if combined ~= "" then
             local low = combined:lower()
+            local leftLow = left:lower()
             if not info.bind and (low:find("account bound") or low:find("warbound")) then
                 info.bind = "Account Bound"
             elseif not info.bind and low == "soulbound" then
@@ -161,13 +194,27 @@ local function ParseTooltipData(tip)
                 info.bind = "Quest"
             elseif low:find("^durability ") or low:find("^sell price") or low:find("^<right click") or combined:find("^\"[^\"]+\"$") then
                 -- Skip noise and flavor quotes
-            elseif low:find("^use:") or low:find("^equip:") or low:find("^chance on hit:") then
-                table.insert(info.useLines, combined)
-                table.insert(info.details, combined)
             else
-                if low:find("begins a quest") then info.startsQuest = true end
-                if low == "locked" then info.locked = true end
-                table.insert(info.details, combined)
+                local isKnownLine = (low == "already known") or low:find("^already known")
+                if isKnownLine then
+                    info.alreadyKnown = true
+                end
+                if low:find("^use:") or low:find("^equip:") or low:find("^chance on hit:") then
+                    table.insert(info.useLines, combined)
+                    table.insert(info.details, combined)
+                else
+                    if low:find("begins a quest") then info.startsQuest = true end
+                    if low == "locked" then info.locked = true end
+                    if low:find("^requires ") or low:find("^classes:") or low:find("^races:") then
+                        table.insert(info.reqLines, combined)
+                    end
+                    table.insert(info.details, combined)
+                end
+                if not isKnownLine and IsRedColor(line.leftColor) and left ~= "" then
+                    table.insert(info.unmetLines, left)
+                elseif IsRedColor(line.rightColor) and right ~= "" and not leftLow:find("^durability") then
+                    table.insert(info.unmetLines, right)
+                end
             end
         end
     end
@@ -454,26 +501,139 @@ local function GetQuests()
     return quests, numQuests
 end
 
+local PRIMARY_SKILL_LINES = {
+    [164] = true, -- Blacksmithing
+    [165] = true, -- Leatherworking
+    [171] = true, -- Alchemy
+    [182] = true, -- Herbalism
+    [186] = true, -- Mining
+    [197] = true, -- Tailoring
+    [202] = true, -- Engineering
+    [333] = true, -- Enchanting
+    [393] = true, -- Skinning
+    [755] = true, -- Jewelcrafting
+    [773] = true, -- Inscription
+}
+
+local SECONDARY_SKILL_LINES = {
+    [129] = true, -- First Aid
+    [185] = true, -- Cooking
+    [356] = true, -- Fishing
+    [794] = true, -- Archaeology
+}
+
+local function GetProfessionTierLabel(maxRank)
+    maxRank = tonumber(maxRank) or 0
+    if maxRank <= 75 then return "Apprentice" end
+    if maxRank <= 150 then return "Journeyman" end
+    if maxRank <= 225 then return "Expert" end
+    if maxRank <= 300 then return "Artisan" end
+    return "Master+"
+end
+
 local function GetProfessionsData()
     local profs = {}
+    local meta = {}
     if GetProfessions then
         local indices = { GetProfessions() }
         for _, idx in pairs(indices) do
             if idx then
-                local name, _, rank, maxRank = GetProfessionInfo(idx)
-                if name then profs[name] = rank .. "/" .. maxRank end
+                local name, _, rank, maxRank, _, _, skillLine, skillModifier = GetProfessionInfo(idx)
+                if name then
+                    rank = tonumber(rank) or 0
+                    maxRank = tonumber(maxRank) or 0
+                    skillModifier = tonumber(skillModifier) or 0
+                    profs[name] = rank .. "/" .. maxRank
+                    local cat = "Unknown"
+                    if skillLine and PRIMARY_SKILL_LINES[skillLine] then
+                        cat = "Primary"
+                    elseif skillLine and SECONDARY_SKILL_LINES[skillLine] then
+                        cat = "Secondary"
+                    end
+                    table.insert(meta, {
+                        name = name,
+                        rank = rank,
+                        maxRank = maxRank,
+                        modifier = skillModifier,
+                        skillLine = skillLine,
+                        category = cat,
+                    })
+                end
             end
         end
     end
     if next(profs) == nil and GetNumSkillLines then
+        local currentHeader = ""
         for i = 1, GetNumSkillLines() do
-            local name, isHeader, _, rank, _, _, maxRank = GetSkillLineInfo(i)
-            if name and not isHeader and maxRank and maxRank > 1 then
-                profs[name] = rank .. "/" .. maxRank
+            local name, isHeader, _, rank, numTempPoints, skillModifier, maxRank = GetSkillLineInfo(i)
+            if isHeader then
+                currentHeader = (name or ""):lower()
+            elseif name and maxRank and maxRank > 1 then
+                local isProfHeader = currentHeader:find("profession") or currentHeader:find("trade") or currentHeader:find("secondary")
+                if isProfHeader then
+                    rank = tonumber(rank) or 0
+                    maxRank = tonumber(maxRank) or 0
+                    local mod = (tonumber(numTempPoints) or 0) + (tonumber(skillModifier) or 0)
+                    profs[name] = rank .. "/" .. maxRank
+                    local cat = currentHeader:find("secondary") and "Secondary" or "Primary"
+                    table.insert(meta, {
+                        name = name,
+                        rank = rank,
+                        maxRank = maxRank,
+                        modifier = mod,
+                        skillLine = nil,
+                        category = cat,
+                    })
+                end
             end
         end
     end
-    return profs
+    table.sort(meta, function(a, b) return a.name < b.name end)
+    return profs, meta
+end
+
+local function BuildProfLookup(profMeta, profsLegacy)
+    local lookup = {}
+    if type(profMeta) == "table" and #profMeta > 0 then
+        for _, p in ipairs(profMeta) do
+            if p.name then
+                lookup[p.name:lower()] = {
+                    name = p.name,
+                    rank = tonumber(p.rank) or 0,
+                    maxRank = tonumber(p.maxRank) or 0,
+                    modifier = tonumber(p.modifier) or 0,
+                }
+            end
+        end
+    elseif type(profsLegacy) == "table" then
+        for name, val in pairs(profsLegacy) do
+            local r, m = tostring(val):match("^(%d+)%s*/%s*(%d+)")
+            lookup[name:lower()] = {
+                name = name,
+                rank = tonumber(r) or 0,
+                maxRank = tonumber(m) or 0,
+                modifier = 0,
+            }
+        end
+    end
+    return lookup
+end
+
+local function FormatProfessionEntry(p)
+    local rank = tonumber(p.rank) or 0
+    local maxRank = tonumber(p.maxRank) or 0
+    local mod = tonumber(p.modifier) or 0
+    local tier = GetProfessionTierLabel(maxRank)
+    local modStr = mod ~= 0 and string.format(" (%+d)", mod) or ""
+    local capFlag = ""
+    if maxRank > 0 and maxRank < 300 then
+        if rank >= maxRank then
+            capFlag = " - AT CAP!"
+        elseif (maxRank - rank) <= 10 then
+            capFlag = " - NEAR CAP"
+        end
+    end
+    return string.format("%s %d/%d%s [%s%s]", p.name, rank, maxRank, modStr, tier, capFlag)
 end
 
 local function GetTalents()
@@ -564,13 +724,105 @@ local function GetBagSpaceSummary()
     return string.format("%d/%d used, %d free (bags: %s)%s", total - free, total, free, table.concat(sizes, ","), rNote)
 end
 
-local function ScanBagsDetailed(bagList, deepTooltips)
+local function IsRecipeOrSkillBook(meta, tip, name)
+    if meta.classID == 9 or meta.itemType == "Recipe" then
+        return true
+    end
+    if type(name) == "string" then
+        if name:find("^Recipe:") or name:find("^Pattern:") or name:find("^Plans:")
+            or name:find("^Formula:") or name:find("^Schematic:") or name:find("^Manual:")
+            or name:find("^Design:") or name:find("^Technique:") then
+            return true
+        end
+    end
+    if tip and tip.useLines and tip.reqLines and #tip.reqLines > 0 then
+        for _, u in ipairs(tip.useLines) do
+            local ul = u:lower()
+            if ul:find("teaches you") or ul:find("raises your potential") or ul:find("permanently increases your") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function EvaluateItemStatus(meta, tip, profLookup, playerLevel, isRecipe)
+    if not tip then return nil end
+    if tip.alreadyKnown then
+        return "ALREADY KNOWN"
+    end
+
+    local locks = {}
+    local seen = {}
+    local function addLock(msg)
+        if not msg or msg == "" then return end
+        local k = msg:lower()
+        if not seen[k] then
+            seen[k] = true
+            table.insert(locks, msg)
+        end
+    end
+
+    local matchedProfReqLines = {}
+    local hasLevelLock = false
+    if tip.reqLines and profLookup then
+        for _, req in ipairs(tip.reqLines) do
+            local profName, reqSkillStr = req:match("^Requires%s+(.-)%s*%((%d+)%)$")
+            if profName and reqSkillStr then
+                local reqSkill = tonumber(reqSkillStr) or 0
+                local p = profLookup[profName:lower()]
+                if not p then
+                    addLock(string.format("requires %s %d (not learned)", profName, reqSkill))
+                    matchedProfReqLines[req:lower()] = true
+                elseif p.rank < reqSkill then
+                    addLock(string.format("needs %s %d, have %d", p.name, reqSkill, p.rank))
+                    matchedProfReqLines[req:lower()] = true
+                end
+            else
+                local reqLvl = tonumber(req:match("^Requires%s+Level%s+(%d+)$"))
+                if reqLvl then
+                    if reqLvl > playerLevel then
+                        addLock("req lvl " .. reqLvl)
+                        hasLevelLock = true
+                    end
+                end
+            end
+        end
+    end
+
+    if not hasLevelLock and meta and meta.reqLevel and meta.reqLevel > playerLevel then
+        addLock("req lvl " .. meta.reqLevel)
+    end
+
+    if tip.unmetLines then
+        for _, ul in ipairs(tip.unmetLines) do
+            local low = ul:lower()
+            local reqLvl = tonumber(low:match("^requires%s+level%s+(%d+)$"))
+            if reqLvl then
+                if reqLvl > playerLevel then addLock("req lvl " .. reqLvl) end
+            elseif not matchedProfReqLines[low] then
+                addLock(ul)
+            end
+        end
+    end
+
+    if #locks > 0 then
+        return "LOCKED: " .. table.concat(locks, "; ")
+    end
+    if isRecipe then
+        return "CAN LEARN"
+    end
+    return nil
+end
+
+local function ScanBagsDetailed(bagList, deepTooltips, profLookup)
     local getSlots = C_Container and C_Container.GetContainerNumSlots
     local getLink = C_Container and C_Container.GetContainerItemLink
     local getInfo = C_Container and C_Container.GetContainerItemInfo
     local playerLevel = (UnitLevel and UnitLevel("player")) or 0
 
     local gearItems = {}
+    local recipesMap = {}
     local specialItems = {}
     local matsMap = {}
     local junkCopper = 0
@@ -582,6 +834,8 @@ local function ScanBagsDetailed(bagList, deepTooltips)
             local link = getLink and getLink(bag, slot)
             if link then
                 local name = link:match("%[(.-)%]") or link
+                local itemID = tonumber(link:match("item:(%d+)"))
+                local idTag = itemID and ("id:" .. itemID) or nil
                 local cInfo = getInfo and getInfo(bag, slot)
                 local count = (type(cInfo) == "table" and cInfo.stackCount) or 1
                 local meta = GetItemMeta(link)
@@ -589,7 +843,7 @@ local function ScanBagsDetailed(bagList, deepTooltips)
 
                 if not meta.name then
                     if not specialItems[name] then
-                        specialItems[name] = { count = count, note = "Uncached" }
+                        specialItems[name] = { count = count, note = idTag and (idTag .. "; Uncached") or "Uncached" }
                     else
                         specialItems[name].count = specialItems[name].count + count
                     end
@@ -599,6 +853,13 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                 elseif meta.equipLoc == "INVTYPE_BAG" then
                     local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { details = {} }
                     local noteParts = { "Bag" }
+                    if idTag then table.insert(noteParts, idTag) end
+                    for _, d in ipairs(tip.details or {}) do
+                        if d:lower():find("slot") then
+                            table.insert(noteParts, d)
+                            break
+                        end
+                    end
                     if tip.bind then table.insert(noteParts, tip.bind) end
                     if stackVendor > 0 then table.insert(noteParts, "vendor:" .. FormatMoney(stackVendor)) end
                     if not specialItems[name] then
@@ -608,7 +869,9 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                     end
                 elseif meta.equipLoc and meta.equipLoc ~= "" and meta.equipLoc ~= "INVTYPE_NON_EQUIP_IGNORE" and meta.equipLoc ~= "INVTYPE_NON_EQUIP" then
                     local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { details = {} }
+                    local status = deepTooltips and EvaluateItemStatus(meta, tip, profLookup, playerLevel, false) or nil
                     local metaParts = {}
+                    if idTag then table.insert(metaParts, idTag) end
                     if tip.bind then table.insert(metaParts, tip.bind) end
                     local slotLabel = meta.equipLoc:gsub("^INVTYPE_", "")
                     if meta.itemSubType and meta.itemSubType ~= "" then
@@ -623,18 +886,49 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                     if stackVendor > 0 then
                         table.insert(metaParts, "vendor:" .. FormatMoney(stackVendor))
                     end
+                    local statusTag = status and (" [" .. status .. "]") or ""
                     local detailStr = #tip.details > 0 and (" [" .. table.concat(tip.details, "; ") .. "]") or ""
-                    table.insert(gearItems, string.format("%s (%s)%s",
-                        name, table.concat(metaParts, ", "), detailStr))
+                    table.insert(gearItems, string.format("%s (%s)%s%s",
+                        name, table.concat(metaParts, ", "), statusTag, detailStr))
                 else
-                    local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { useLines = {}, details = {} }
+                    local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { useLines = {}, details = {}, reqLines = {}, unmetLines = {} }
+                    local isRecipe = IsRecipeOrSkillBook(meta, tip, name)
                     local isQuest = (tip.bind == "Quest") or tip.startsQuest or (meta.classID == 12) or (meta.itemType == "Quest")
                     local isCrate = name:find("^Waylaid Crate") or name:find("^Sealed .*Crate")
-                    if isQuest or isCrate or tip.locked or (#tip.useLines > 0 and meta.classID ~= 0) then
-                        if not specialItems[name] then
+                    if isRecipe then
+                        if not recipesMap[name] then
+                            local status = deepTooltips and EvaluateItemStatus(meta, tip, profLookup, playerLevel, true) or nil
                             local noteParts = {}
+                            if idTag then table.insert(noteParts, idTag) end
                             if tip.bind then table.insert(noteParts, tip.bind) end
-                            if tip.locked or tip.startsQuest then
+                            if meta.reqLevel and meta.reqLevel > playerLevel then
+                                table.insert(noteParts, "req:" .. meta.reqLevel)
+                            end
+                            local detailParts = {}
+                            for _, d in ipairs(tip.details or {}) do
+                                table.insert(detailParts, d)
+                            end
+                            local statusTag = status and (" [" .. status .. "]") or ""
+                            local detailStr = (#detailParts > 0) and (" [" .. table.concat(detailParts, "; ") .. "]") or ""
+                            recipesMap[name] = {
+                                count = count,
+                                copper = stackVendor,
+                                meta = (#noteParts > 0) and (" (" .. table.concat(noteParts, ", ") .. ")") or "",
+                                statusTag = statusTag,
+                                detailStr = detailStr,
+                            }
+                        else
+                            recipesMap[name].count = recipesMap[name].count + count
+                            recipesMap[name].copper = recipesMap[name].copper + stackVendor
+                        end
+                    elseif isQuest or isCrate or tip.locked or (#tip.useLines > 0 and meta.classID ~= 0) then
+                        if not specialItems[name] then
+                            local status = deepTooltips and EvaluateItemStatus(meta, tip, profLookup, playerLevel, false) or nil
+                            local noteParts = {}
+                            if idTag then table.insert(noteParts, idTag) end
+                            if tip.bind then table.insert(noteParts, tip.bind) end
+                            if status then table.insert(noteParts, status) end
+                            if tip.locked or tip.startsQuest or isCrate or (tip.reqLines and #tip.reqLines > 0) or tip.alreadyKnown then
                                 for _, d in ipairs(tip.details) do table.insert(noteParts, d) end
                             else
                                 for _, u in ipairs(tip.useLines) do table.insert(noteParts, u) end
@@ -642,13 +936,14 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                             if meta.reqLevel and meta.reqLevel > playerLevel then
                                 table.insert(noteParts, "req:" .. meta.reqLevel)
                             end
-                            specialItems[name] = { count = count, note = table.concat(noteParts, "; ") }
+                            specialItems[name] = { count = count, copper = stackVendor, note = table.concat(noteParts, "; ") }
                         else
                             specialItems[name].count = specialItems[name].count + count
+                            specialItems[name].copper = (specialItems[name].copper or 0) + stackVendor
                         end
                     else
                         if not matsMap[name] then
-                            local useNote = (#tip.useLines > 0) and (" [" .. table.concat(tip.useLines, "; ") .. "]") or ""
+                            local status = deepTooltips and EvaluateItemStatus(meta, tip, profLookup, playerLevel, false) or nil
                             local metaTags = {}
                             if tip.bind == "Soulbound" or tip.bind == "Account Bound" then
                                 table.insert(metaTags, tip.bind)
@@ -656,7 +951,23 @@ local function ScanBagsDetailed(bagList, deepTooltips)
                             if meta.reqLevel and meta.reqLevel > playerLevel then
                                 table.insert(metaTags, "req:" .. meta.reqLevel)
                             end
+                            if status then
+                                table.insert(metaTags, status)
+                                if idTag then table.insert(metaTags, 1, idTag) end
+                            elseif tip.reqLines and #tip.reqLines > 0 and idTag then
+                                table.insert(metaTags, 1, idTag)
+                            end
+                            local detailParts = {}
+                            for _, r in ipairs(tip.reqLines or {}) do
+                                if not r:lower():find("^requires level %d+$") then
+                                    table.insert(detailParts, r)
+                                end
+                            end
+                            for _, u in ipairs(tip.useLines or {}) do
+                                table.insert(detailParts, u)
+                            end
                             local metaStr = (#metaTags > 0) and (" (" .. table.concat(metaTags, ", ") .. ")") or ""
+                            local useNote = (#detailParts > 0) and (" [" .. table.concat(detailParts, "; ") .. "]") or ""
                             matsMap[name] = { count = count, copper = stackVendor, note = metaStr .. useNote }
                         else
                             matsMap[name].count = matsMap[name].count + count
@@ -670,11 +981,20 @@ local function ScanBagsDetailed(bagList, deepTooltips)
 
     table.sort(gearItems)
 
+    local recipesList = {}
+    for name, d in pairs(recipesMap) do
+        local qty = d.count > 1 and (" x" .. d.count) or ""
+        local vendorStr = (d.copper and d.copper > 0) and (" (vendor:" .. FormatMoney(d.copper) .. ")") or ""
+        table.insert(recipesList, name .. qty .. d.meta .. d.statusTag .. d.detailStr .. vendorStr)
+    end
+    table.sort(recipesList)
+
     local specialList = {}
     for name, d in pairs(specialItems) do
         local qty = d.count > 1 and (" x" .. d.count) or ""
         local n = (d.note and d.note ~= "") and (" (" .. d.note .. ")") or ""
-        table.insert(specialList, name .. qty .. n)
+        local v = (d.copper and d.copper > 0 and not (d.note and d.note:find("vendor:"))) and (" (vendor:" .. FormatMoney(d.copper) .. ")") or ""
+        table.insert(specialList, name .. qty .. n .. v)
     end
     table.sort(specialList)
 
@@ -688,6 +1008,7 @@ local function ScanBagsDetailed(bagList, deepTooltips)
 
     return {
         gear = gearItems,
+        recipes = recipesList,
         special = specialList,
         mats = matsList,
         junkSummary = junkCount > 0 and string.format("%d grey items (vendor: %s)", junkCount, FormatMoney(junkCopper)) or nil
@@ -743,38 +1064,246 @@ local function GetTrainedSpells()
     return out
 end
 
+local function EnsureCurrentDBEntry()
+    local charKey, legacyName = GetCharKey()
+    if not charKey then return nil, nil end
+    WarTableDB = WarTableDB or {}
+    if not WarTableDB[charKey] and legacyName and legacyName ~= charKey and type(WarTableDB[legacyName]) == "table" then
+        WarTableDB[charKey] = WarTableDB[legacyName]
+        WarTableDB[legacyName] = nil
+    end
+    WarTableDB[charKey] = WarTableDB[charKey] or {}
+    return WarTableDB[charKey], charKey
+end
+
+local function CacheKnownRecipes()
+    local entry = EnsureCurrentDBEntry()
+    if not entry then return false end
+
+    local profName = nil
+    local rank, maxRank = 0, 0
+    local recipes = {}
+    local seen = {}
+
+    if C_TradeSkillUI and C_TradeSkillUI.GetAllRecipeIDs and C_TradeSkillUI.GetRecipeInfo then
+        if C_TradeSkillUI.GetBaseProfessionInfo then
+            local ok, base = pcall(C_TradeSkillUI.GetBaseProfessionInfo)
+            if ok and type(base) == "table" and base.professionName and base.professionName ~= "" then
+                profName = base.professionName
+                rank = tonumber(base.skillLevel or base.rank) or 0
+                maxRank = tonumber(base.maxSkillLevel or base.maxRank) or 0
+            end
+        end
+        if (not profName or profName == "") and C_TradeSkillUI.GetChildProfessionInfo then
+            local ok, child = pcall(C_TradeSkillUI.GetChildProfessionInfo)
+            if ok and type(child) == "table" and child.professionName and child.professionName ~= "" then
+                profName = child.professionName
+                rank = tonumber(child.skillLevel or child.rank) or 0
+                maxRank = tonumber(child.maxSkillLevel or child.maxRank) or 0
+            end
+        end
+        if profName and profName ~= "" then
+            local ok, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
+            if ok and type(ids) == "table" then
+                for _, rid in ipairs(ids) do
+                    local rOk, info = pcall(C_TradeSkillUI.GetRecipeInfo, rid)
+                    if rOk and type(info) == "table" and info.learned and info.name and info.name ~= "" and not seen[info.name] then
+                        seen[info.name] = true
+                        table.insert(recipes, info.name)
+                    end
+                end
+            end
+        end
+    end
+
+    if (not profName or profName == "") and GetTradeSkillLine and GetNumTradeSkills and GetTradeSkillInfo then
+        local ok, name, r, m = pcall(GetTradeSkillLine)
+        if ok and name and name ~= "" and name ~= "UNKNOWN" then
+            profName = name
+            rank = tonumber(r) or 0
+            maxRank = tonumber(m) or 0
+            local num = GetNumTradeSkills() or 0
+            for i = 1, num do
+                local sOk, sName, sType = pcall(GetTradeSkillInfo, i)
+                if sOk and sName and sName ~= "" and sType ~= "header" and sType ~= "subheader" and not seen[sName] then
+                    seen[sName] = true
+                    table.insert(recipes, sName)
+                end
+            end
+        end
+    end
+
+    if not profName or profName == "" or #recipes == 0 then return false end
+    table.sort(recipes)
+    entry.knownRecipes = type(entry.knownRecipes) == "table" and entry.knownRecipes or {}
+    entry.knownRecipes[profName] = {
+        rank = rank,
+        maxRank = maxRank,
+        count = #recipes,
+        list = recipes,
+        updated = date("%Y-%m-%d %H:%M"),
+    }
+    return true, profName, #recipes
+end
+
+local function CacheFlightPaths()
+    if not (NumTaxiNodes and TaxiNodeName and TaxiNodeGetType) then return false end
+    local entry = EnsureCurrentDBEntry()
+    if not entry then return false end
+    local num = NumTaxiNodes() or 0
+    if num <= 0 then return false end
+
+    entry.flightPaths = type(entry.flightPaths) == "table" and entry.flightPaths or {}
+    local added = 0
+    for i = 1, num do
+        local nType = TaxiNodeGetType(i)
+        if nType == "CURRENT" or nType == "REACHABLE" then
+            local name = TaxiNodeName(i)
+            if name and name ~= "" and not entry.flightPaths[name] then
+                entry.flightPaths[name] = true
+                added = added + 1
+            end
+        end
+    end
+    entry.flightPathsUpdated = date("%Y-%m-%d %H:%M")
+    local total = 0
+    for _ in pairs(entry.flightPaths) do total = total + 1 end
+    return true, added, total
+end
+
+local function CacheTrainerSpells()
+    if not (GetNumTrainerServices and GetTrainerServiceInfo) then return false end
+    if IsTradeskillTrainer and IsTradeskillTrainer() then return false end
+    local entry = EnsureCurrentDBEntry()
+    if not entry then return false end
+
+    local num = GetNumTrainerServices() or 0
+    if num <= 0 then return false end
+
+    local available = {}
+    local unavailable = {}
+    for i = 1, num do
+        local name, subName, category = GetTrainerServiceInfo(i)
+        if name and name ~= "" and (category == "available" or category == "unavailable") then
+            local cost = (GetTrainerServiceCost and GetTrainerServiceCost(i)) or 0
+            local reqLvl = (GetTrainerServiceLevelReq and GetTrainerServiceLevelReq(i)) or 0
+            local label = (subName and subName ~= "") and string.format("%s (%s)", name, subName) or name
+            local parts = {}
+            if reqLvl > 0 and category == "unavailable" then table.insert(parts, "lvl:" .. reqLvl) end
+            if cost > 0 then table.insert(parts, FormatMoney(cost)) end
+            local formatted = (#parts > 0) and (label .. " [" .. table.concat(parts, ", ") .. "]") or label
+            if category == "available" then
+                table.insert(available, formatted)
+            else
+                table.insert(unavailable, formatted)
+            end
+        end
+    end
+
+    table.sort(available)
+    table.sort(unavailable)
+    entry.trainerSpells = {
+        available = available,
+        unavailable = unavailable,
+    }
+    entry.trainerLevel = (UnitLevel and UnitLevel("player")) or 0
+    entry.trainerUpdated = date("%Y-%m-%d %H:%M")
+    return true, #available, #unavailable
+end
+
+local function CacheMailInbox()
+    if not (GetInboxNumItems and GetInboxHeaderInfo) then return false end
+    local entry = EnsureCurrentDBEntry()
+    if not entry then return false end
+
+    local numItems, totalItems = GetInboxNumItems()
+    numItems = tonumber(numItems) or 0
+    totalItems = tonumber(totalItems) or numItems
+    local totalCopper = 0
+    local codCount = 0
+    local itemMap = {}
+    local itemOrder = {}
+    local maxAttach = ATTACHMENTS_MAX_RECEIVE or 16
+
+    for i = 1, numItems do
+        local _, _, _, _, money, codAmount, _, hasItem = GetInboxHeaderInfo(i)
+        money = tonumber(money) or 0
+        codAmount = tonumber(codAmount) or 0
+        if codAmount > 0 then
+            codCount = codCount + 1
+        elseif money > 0 then
+            totalCopper = totalCopper + money
+        end
+        if hasItem and hasItem ~= 0 and GetInboxItemLink then
+            for a = 1, maxAttach do
+                local ok, link = pcall(GetInboxItemLink, i, a)
+                if ok and link then
+                    local iName = link:match("%[(.-)%]") or link
+                    local cnt = 1
+                    if GetInboxItem then
+                        local _, _, _, itemCount = GetInboxItem(i, a)
+                        if tonumber(itemCount) and tonumber(itemCount) > 0 then cnt = tonumber(itemCount) end
+                    end
+                    if not itemMap[iName] then
+                        itemMap[iName] = cnt
+                        table.insert(itemOrder, iName)
+                    else
+                        itemMap[iName] = itemMap[iName] + cnt
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(itemOrder)
+    local items = {}
+    for _, iName in ipairs(itemOrder) do
+        local cnt = itemMap[iName]
+        table.insert(items, cnt > 1 and (iName .. " x" .. cnt) or iName)
+    end
+
+    entry.mail = {
+        count = numItems,
+        totalCount = totalItems,
+        copper = totalCopper,
+        moneyStr = FormatMoney(totalCopper),
+        codCount = codCount,
+        items = items,
+    }
+    entry.mailUpdated = date("%Y-%m-%d %H:%M")
+    return true
+end
+
 local function GetAccountAlts(currentKey)
     local alts = {}
+    local altCopper = 0
     for altKey, altData in pairs(WarTableDB or {}) do
         if altKey ~= currentKey and altKey:sub(1, 1) ~= "_" and type(altData) == "table" and altData.level then
             local aProfs = {}
             for pk, pv in pairs(altData.professions or {}) do table.insert(aProfs, pk .. " " .. pv) end
             table.sort(aProfs)
             local dateStr = altData.updated and (", " .. altData.updated:sub(1, 10)) or ""
+            local c = tonumber(altData.copper) or ((tonumber(altData.gold) or 0) * 10000)
+            altCopper = altCopper + c
             table.insert(alts, string.format("%s (Lvl %d %s, %s%s%s)",
                 altKey, altData.level, altData.class or "?", altData.moneyStr or ((altData.gold or 0) .. "g"),
                 #aProfs > 0 and (", " .. table.concat(aProfs, "/")) or "", dateStr))
         end
     end
     table.sort(alts)
-    return alts
+    return alts, altCopper
 end
 
 local function CollectSnapshot(deepMode, isBankEvent)
-    local charKey, legacyName = GetCharKey()
-    if not charKey then return nil end
-
-    WarTableDB = WarTableDB or {}
-    if not WarTableDB[charKey] and legacyName and legacyName ~= charKey and type(WarTableDB[legacyName]) == "table" then
-        WarTableDB[charKey] = WarTableDB[legacyName]
-        WarTableDB[legacyName] = nil
-    end
-    local existing = WarTableDB[charKey] or {}
+    local existing, charKey = EnsureCurrentDBEntry()
+    if not existing or not charKey then return nil end
 
     if isBankEvent then
-        local bankScanned = SafeCall(function() return ScanBagsDetailed(GetBankBagIndices(), true) end, {})
+        local bankLookup = BuildProfLookup(existing.professionsMeta, existing.professions)
+        local bankScanned = SafeCall(function() return ScanBagsDetailed(GetBankBagIndices(), true, bankLookup) end, {})
         existing.bank = {
             gear = bankScanned.gear or {},
+            recipes = bankScanned.recipes or {},
             special = bankScanned.special or {},
             mats = bankScanned.mats or {},
             junkSummary = bankScanned.junkSummary,
@@ -806,6 +1335,19 @@ local function CollectSnapshot(deepMode, isBankEvent)
         end
     end
 
+    local profs, profsMeta = nil, nil
+    do
+        local ok, p, pm = pcall(GetProfessionsData)
+        if ok then
+            profs = p or {}
+            profsMeta = pm or {}
+        else
+            profs = {}
+            profsMeta = {}
+        end
+    end
+    local profLookup = BuildProfLookup(profsMeta, profs)
+
     local snap = {
         updated = date("%Y-%m-%d %H:%M"),
         class = class or "UNKNOWN",
@@ -827,17 +1369,26 @@ local function CollectSnapshot(deepMode, isBankEvent)
         buffs = SafeCall(GetActiveBuffs, {}),
         weaponEnchants = SafeCall(GetTempWeaponEnchants, {}),
         talents = SafeCall(GetTalents, { picks = {} }),
-        professions = SafeCall(GetProfessionsData, {}),
+        professions = profs,
+        professionsMeta = profsMeta,
         reputation = SafeCall(GetReputation, {}),
         bagSpace = SafeCall(GetBagSpaceSummary, ""),
         gear = SafeCall(function() return GetGear(deepMode) end, {}),
         quests = quests,
         numQuests = numQuests,
-        bagsDetailed = deepMode and SafeCall(function() return ScanBagsDetailed(playerBags, true) end, nil) or existing.bagsDetailed,
+        bagsDetailed = deepMode and SafeCall(function() return ScanBagsDetailed(playerBags, true, profLookup) end, nil) or existing.bagsDetailed,
         currencies = deepMode and SafeCall(GetCurrencies, {}) or (existing.currencies or {}),
         spells = deepMode and SafeCall(GetTrainedSpells, {}) or (existing.spells or {}),
         bank = existing.bank,
         bankUpdated = existing.bankUpdated,
+        knownRecipes = existing.knownRecipes,
+        flightPaths = existing.flightPaths,
+        flightPathsUpdated = existing.flightPathsUpdated,
+        trainerSpells = existing.trainerSpells,
+        trainerLevel = existing.trainerLevel,
+        trainerUpdated = existing.trainerUpdated,
+        mail = existing.mail,
+        mailUpdated = existing.mailUpdated,
     }
 
     WarTableDB[charKey] = snap
@@ -846,8 +1397,9 @@ end
 
 local function HasBankData(bank)
     if type(bank) ~= "table" then return false end
-    if bank.gear or bank.special or bank.mats or bank.junkSummary then
+    if bank.gear or bank.recipes or bank.special or bank.mats or bank.junkSummary then
         return (bank.gear and #bank.gear > 0)
+            or (bank.recipes and #bank.recipes > 0)
             or (bank.special and #bank.special > 0)
             or (bank.mats and #bank.mats > 0)
             or (bank.junkSummary ~= nil)
@@ -876,17 +1428,36 @@ local function BuildPromptExport(forceRescan)
     local incEquipFull  = isDeep or (mode ~= "economy")
     local incQuests     = isDeep or (mode == "briefing")
     local incBagGear    = true
+    local incBagRecipes = isDeep or (mode ~= "gear")
     local incBagSpecial = isDeep or (mode ~= "gear")
     local incBagMats    = isDeep or (mode ~= "gear")
     local incSpells     = isDeep or (mode == "gear")
+    local incTrainer    = isDeep or (mode == "gear")
+    local incKnownRec   = isDeep or (mode == "economy")
+    local incFlightP    = isDeep or (mode == "briefing")
+    local incMail       = isDeep or (mode == "economy")
     local incBank       = isDeep or (mode == "economy")
     local incAlts       = isDeep or (mode == "economy")
-    local incCurrencies = isDeep or (mode == "economy")
+    local incCurrencies = true
 
-    local alts = incAlts and GetAccountAlts(charKey) or {}
-    local hasSpells = incSpells and snap.spells and #snap.spells > 0
-    local hasBank   = incBank and HasBankData(snap.bank)
-    local hasAlts   = incAlts and #alts > 0
+    local alts, altCopper = {}, 0
+    if incAlts then
+        alts, altCopper = GetAccountAlts(charKey)
+    end
+    local hasSpells  = incSpells and snap.spells and #snap.spells > 0
+    local hasTrainer = incTrainer and type(snap.trainerSpells) == "table"
+        and ((snap.trainerSpells.available and #snap.trainerSpells.available > 0)
+            or (snap.trainerSpells.unavailable and #snap.trainerSpells.unavailable > 0))
+    local hasKnownRec = incKnownRec and type(snap.knownRecipes) == "table" and next(snap.knownRecipes) ~= nil
+    local fpList = {}
+    if incFlightP and type(snap.flightPaths) == "table" then
+        for fpName in pairs(snap.flightPaths) do table.insert(fpList, fpName) end
+        table.sort(fpList)
+    end
+    local hasFPs  = #fpList > 0
+    local hasMail = incMail and type(snap.mail) == "table" and (snap.mail.count or 0) > 0
+    local hasBank = incBank and HasBankData(snap.bank)
+    local hasAlts = incAlts and #alts > 0
 
     local dataLines = {}
     local function addData(s) table.insert(dataLines, s) end
@@ -939,10 +1510,28 @@ local function BuildPromptExport(forceRescan)
         addData("TALENTS: " .. (#tPicks > 0 and table.concat(tPicks, ", ") or "None"))
     end
 
-    local profList = {}
-    for k, v in pairs(snap.professions or {}) do table.insert(profList, k .. " " .. v) end
-    table.sort(profList)
-    addData("PROFESSIONS: " .. (#profList > 0 and table.concat(profList, " | ") or "None"))
+    if type(snap.professionsMeta) == "table" and #snap.professionsMeta > 0 then
+        local primList, secList, otherList = {}, {}, {}
+        for _, p in ipairs(snap.professionsMeta) do
+            local formatted = FormatProfessionEntry(p)
+            if p.category == "Primary" then
+                table.insert(primList, formatted)
+            elseif p.category == "Secondary" then
+                table.insert(secList, formatted)
+            else
+                table.insert(otherList, formatted)
+            end
+        end
+        addData(string.format("PROFESSIONS (Primary %d/2 | Secondary %d/3):", #primList, #secList))
+        if #primList > 0 then addData("  [Primary] " .. table.concat(primList, " | ")) end
+        if #secList > 0 then addData("  [Secondary] " .. table.concat(secList, " | ")) end
+        if #otherList > 0 then addData("  [Other] " .. table.concat(otherList, " | ")) end
+    else
+        local profList = {}
+        for k, v in pairs(snap.professions or {}) do table.insert(profList, k .. " " .. v) end
+        table.sort(profList)
+        addData("PROFESSIONS: " .. (#profList > 0 and table.concat(profList, " | ") or "None"))
+    end
 
     local repList = {}
     for k, v in pairs(snap.reputation or {}) do table.insert(repList, k .. ": " .. v) end
@@ -1006,6 +1595,10 @@ local function BuildPromptExport(forceRescan)
             addData("    * " .. (isDeep and g or CompactTooltipForStandard(g)))
         end
     end
+    if incBagRecipes and bd.recipes and #bd.recipes > 0 then
+        addData("  [Recipes & Books]:")
+        for _, r in ipairs(bd.recipes) do addData("    * " .. r) end
+    end
     if incBagSpecial and bd.special and #bd.special > 0 then
         addData("  [Quest / Usable / Crates / Bags]:")
         for _, s in ipairs(bd.special) do addData("    * " .. s) end
@@ -1018,15 +1611,72 @@ local function BuildPromptExport(forceRescan)
         addData("")
         addData("TRAINED ACTIVE SPELLS (Highest Rank): " .. table.concat(snap.spells, ", "))
     end
+    if hasTrainer then
+        addData("")
+        local stale = (snap.trainerLevel and snap.trainerLevel < snap.level)
+            and string.format(" [STALE: scanned at lvl %d, now lvl %d]", snap.trainerLevel, snap.level)
+            or ""
+        addData(string.format("CACHED CLASS TRAINER (updated %s)%s:", snap.trainerUpdated or "?", stale))
+        if snap.trainerSpells.available and #snap.trainerSpells.available > 0 then
+            addData("  [Available]: " .. table.concat(snap.trainerSpells.available, ", "))
+        end
+        if isDeep and snap.trainerSpells.unavailable and #snap.trainerSpells.unavailable > 0 then
+            addData("  [Unavailable]: " .. table.concat(snap.trainerSpells.unavailable, ", "))
+        end
+    elseif incTrainer and isDeep then
+        addData("")
+        addData("CACHED CLASS TRAINER: Not scanned yet (visit a class trainer once to cache unlearned spells & costs).")
+    end
+    if hasKnownRec then
+        addData("")
+        local rNames = {}
+        for pName in pairs(snap.knownRecipes) do table.insert(rNames, pName) end
+        table.sort(rNames)
+        addData("CACHED KNOWN RECIPES:")
+        for _, pName in ipairs(rNames) do
+            local rData = snap.knownRecipes[pName]
+            local dt = rData.updated and rData.updated:sub(1, 10) or "?"
+            local skillStr = (rData.maxRank and rData.maxRank > 0) and string.format(" %d/%d", rData.rank or 0, rData.maxRank) or ""
+            if isDeep then
+                addData(string.format("  [%s%s — %d known, %s]: %s", pName, skillStr, rData.count or 0, dt, table.concat(rData.list or {}, ", ")))
+            else
+                addData(string.format("  [%s%s — %d known, %s]", pName, skillStr, rData.count or 0, dt))
+            end
+        end
+    elseif incKnownRec and isDeep then
+        addData("")
+        addData("CACHED KNOWN RECIPES: Not scanned yet (open a profession window once to cache learned recipes).")
+    end
+    if hasFPs then
+        addData("")
+        addData(string.format("CACHED FLIGHT PATHS (%d discovered, updated %s): %s",
+            #fpList, snap.flightPathsUpdated and snap.flightPathsUpdated:sub(1, 10) or "?", table.concat(fpList, " | ")))
+    elseif incFlightP and isDeep then
+        addData("")
+        addData("CACHED FLIGHT PATHS: Not scanned yet (open a Flight Master once to cache discovered routes).")
+    end
+    if hasMail then
+        addData("")
+        local m = snap.mail
+        local mParts = { string.format("%d/%d mail", m.count or 0, m.totalCount or m.count or 0) }
+        if (m.copper or 0) > 0 then table.insert(mParts, "gold:" .. (m.moneyStr or FormatMoney(m.copper))) end
+        if (m.codCount or 0) > 0 then table.insert(mParts, m.codCount .. " COD") end
+        if m.items and #m.items > 0 then table.insert(mParts, "items: " .. table.concat(m.items, ", ")) end
+        addData(string.format("CACHED MAILBOX (updated %s): %s", snap.mailUpdated or "?", table.concat(mParts, " | ")))
+    end
     if hasBank then
         addData("")
         local b = snap.bank
-        if b.gear or b.special or b.mats or b.junkSummary then
+        if b.gear or b.recipes or b.special or b.mats or b.junkSummary then
             addData(string.format("CACHED BANK (updated %s):", snap.bankUpdated or "?"))
             if b.junkSummary then addData("  [Grey Trash]: " .. b.junkSummary) end
             if b.gear and #b.gear > 0 then
                 addData("  [Gear]:")
                 for _, g in ipairs(b.gear) do addData("    * " .. g) end
+            end
+            if b.recipes and #b.recipes > 0 then
+                addData("  [Recipes & Books]:")
+                for _, r in ipairs(b.recipes) do addData("    * " .. r) end
             end
             if b.special and #b.special > 0 then
                 addData("  [Quest / Usable / Crates / Bags]:")
@@ -1044,7 +1694,8 @@ local function BuildPromptExport(forceRescan)
     end
     if hasAlts then
         addData("")
-        addData("ACCOUNT ALTS: " .. table.concat(alts, " | "))
+        local totalAccountCopper = (snap.copper or 0) + altCopper
+        addData(string.format("ACCOUNT ALTS (Total Account Gold: %s): %s", FormatMoney(totalAccountCopper), table.concat(alts, " | ")))
     end
 
     if not includeCoach then
@@ -1058,25 +1709,38 @@ local function BuildPromptExport(forceRescan)
     addPrompt("ROLE: Act as a concise, factual min-max coach for World of Warcraft: Forever.")
     addPrompt("PLAYER INTENT / SPEC GOAL: " .. goalFull)
     addPrompt(isSv
-        and "LANGUAGE: Answer strictly in Swedish (keep WoW item, quest, spell, and zone names in English)."
+        and "LANGUAGE: Answer strictly in Swedish (keep WoW item, quest, spell, profession, recipe, buff, talent, and zone names in English)."
         or "LANGUAGE: Answer in English.")
     addPrompt("RULES:")
-    addPrompt("1. Search current web sources (Wowhead Forever, Warcraft Tavern, Forever class guides) before advising. Do NOT assume 2004 Vanilla or SoD mechanics without checking WoW: Forever specifics (custom zones/dungeons, +5% kill-XP cooked food, Cozy Sleeping Bag 3-stack buff, profession Camping buffs, Craftsman's Writs, Legacy perks). Clearly separate verified Forever facts from assumptions.")
-    addPrompt("2. Respect PLAYER INTENT above (do not advise respeccing away from their chosen role if they picked 'Keep Current Spec' or a dungeon role). Stick strictly to the exported sections below and do NOT ask for screenshots of missing UI panels.")
+    addPrompt("1. Search current web sources for WoW: Forever (e.g. Wowhead, Warcraft Tavern, Icy Veins, Method, Warperia, Mobalytics, classicwowforever.com) before advising. If you do NOT have live web search access, say so clearly at the top and warn before giving WoW: Forever-specific advice instead of guessing. Do NOT assume 2004 Vanilla, SoD, or Retail mechanics without verifying WoW: Forever specifics (40-quest cap, Reagent Bag, custom zones/dungeons, +5% kill-XP cooked food, Cozy Sleeping Bag 3-stack buff, profession Camping buffs, Craftsman's Writs, Waylaid Crates / Merchant's Favor, Legacy perks).")
+    addPrompt("2. Respect PLAYER INTENT above (do not advise respeccing away from their chosen role if they picked 'Keep Current Spec' or a dungeon role). Trust exported ground-truth tags ([CAN LEARN], [LOCKED: ...], [ALREADY KNOWN], req:N, [FAILED], AT CAP!, STATS form) over memory. Stick strictly to the exported sections below; do NOT ask for screenshots, and if data is missing (e.g. uncached bank/recipes, missing requirement), say so explicitly or mark claims [unverified].")
+    addPrompt("3. PROFESSIONS & RECIPES: Never advise learning, crafting, training, or using a recipe/rank/item unless the player's exported PROFESSIONS skill and CHAR level meet its requirement (or it is tagged [CAN LEARN]). WoW: Forever uses Apprentice (1-75), Journeyman (75-150), Expert (150-225), and Artisan (225-300) caps with profession-specific level, book, and quest unlocks—verify before advising.")
 
     local extras = {}
     if hasSpells then
         table.insert(extras, "cross-check TRAINED ACTIVE SPELLS against level " .. snap.level .. " to flag skipped core spell ranks (and low-priority ranks worth skipping to save gold)")
     end
+    if hasTrainer then
+        table.insert(extras, "review CACHED CLASS TRAINER unlearned spells/costs (noting any STALE level warning) to decide what to train vs skip")
+    end
+    if hasKnownRec then
+        table.insert(extras, "use CACHED KNOWN RECIPES when matching bag/bank materials or deciding whether to keep/sell recipes")
+    end
+    if hasFPs then
+        table.insert(extras, "use CACHED FLIGHT PATHS when estimating travel time and quest routing")
+    end
+    if hasMail then
+        table.insert(extras, "include pending gold/items from CACHED MAILBOX in gold & bag cleanup")
+    end
     if hasBank then
         table.insert(extras, "factor in CACHED BANK items to avoid duplicate purchases or suggest retrieving/depositing materials")
     end
     if hasAlts then
-        table.insert(extras, "note useful ACCOUNT ALTS synergies (profession cooldowns/materials or gold support)")
+        table.insert(extras, "note useful ACCOUNT ALTS synergies (profession cooldowns/materials or Total Account Gold support)")
     end
 
     if mode == "gear" then
-        addPrompt("3. FOCUS (Gear & Spec Audit): (a) Evaluate talent synergy & next 5 talent points for " .. goalFull .. ", (b) Compare EQUIPPED GEAR vs Equippable Gear in Bags slot-by-slot using the exported tooltip stats, (c) Flag empty/lagging slots and the easiest Forever quest/dungeon/reputation upgrades near level " .. snap.level .. ".")
+        addPrompt("4. FOCUS (Gear & Spec Audit): (a) Evaluate talent synergy & next 5 talent points for " .. goalFull .. ", (b) Compare EQUIPPED GEAR vs Equippable Gear in Bags slot-by-slot using the exported tooltip stats, (c) Flag empty/lagging slots and the easiest Forever quest/dungeon/reputation upgrades near level " .. snap.level .. ".")
     elseif mode == "economy" then
         local goldGoal = "level 40 Apprentice Riding & core training"
         if snap.level >= 60 then
@@ -1084,13 +1748,13 @@ local function BuildPromptExport(forceRescan)
         elseif snap.level >= 40 then
             goldGoal = "level 60 Journeyman Riding / epic mount & core training"
         end
-        addPrompt("3. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. ", (b) Check bag & Reagent Bag upgrade priority, (c) Flag profession bottlenecks relative to level " .. snap.level .. ".")
+        addPrompt("4. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. ", (b) Respect [CAN LEARN] / [LOCKED: ...] / [ALREADY KNOWN] on recipes, (c) Check bag & Reagent Bag upgrade priority and flag profession bottlenecks/caps relative to level " .. snap.level .. ".")
     else
-        addPrompt("3. FOCUS (Session Briefing): Deliver 4 concise sections: (1) Best Immediate XP Move & Route (rate High/Med/Low value weighing Rested XP & quest cluster density vs travel time; apply 'all quests once at mid-level' for dungeons), (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks), (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. ", (4) Gold & Profession Discipline.")
+        addPrompt("4. FOCUS (Session Briefing): Deliver 4 concise sections: (1) Best Immediate XP Move & Route (rate High/Med/Low value weighing Rested XP & quest cluster density vs travel time; apply 'all quests once at mid-level' for dungeons), (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks), (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. ", (4) Gold & Profession Discipline (respect recipe tags & AT CAP!/NEAR CAP flags).")
     end
 
     if #extras > 0 then
-        addPrompt("4. EXTRA DATA CHECKS: Also " .. table.concat(extras, "; ") .. ".")
+        addPrompt("5. EXTRA DATA CHECKS: Also " .. table.concat(extras, "; ") .. ".")
     end
 
     addPrompt("")
@@ -1115,7 +1779,10 @@ local function RefreshExportUI(forceRescan)
 
     local chars = #text
     local estTokens = math.ceil(chars / 4)
-    uiFrame.statusText:SetText(string.format("%d chars (~%d tokens) — Highlighted & ready: press Ctrl+C and paste into your AI chat.", chars, estTokens))
+    local pasteHint = coachOn
+        and "Press Ctrl+C & paste into an AI chat with web search enabled."
+        or "Highlighted & ready: press Ctrl+C to copy raw data."
+    uiFrame.statusText:SetText(string.format("%d chars (~%d tokens) — %s", chars, estTokens, pasteHint))
 end
 
 local function CreateCycleButton(parent, width, x, y, onClick, getTooltipFn)
@@ -1301,6 +1968,52 @@ frame:SetScript("OnEvent", function(_, event)
                 CollectSnapshot(false, true)
             end
         end
+    elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_LIST_UPDATE" then
+        if not recipeSavePending then
+            if C_Timer and C_Timer.After then
+                recipeSavePending = true
+                C_Timer.After(0.4, function()
+                    recipeSavePending = false
+                    CacheKnownRecipes()
+                end)
+            else
+                CacheKnownRecipes()
+            end
+        end
+    elseif event == "TAXIMAP_OPENED" then
+        local ok, added, total = CacheFlightPaths()
+        if ok and added and added > 0 then
+            print(string.format("|cff00ff88WarTable:|r Cached %d new flight path(s) (%d total).", added, total))
+        end
+    elseif event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" then
+        if not trainerSavePending then
+            if C_Timer and C_Timer.After then
+                trainerSavePending = true
+                C_Timer.After(0.4, function()
+                    trainerSavePending = false
+                    CacheTrainerSpells()
+                end)
+            else
+                CacheTrainerSpells()
+            end
+        end
+    elseif event == "MAIL_SHOW" or event == "MAIL_INBOX_UPDATE" then
+        mailOpen = true
+        if not mailSavePending then
+            if C_Timer and C_Timer.After then
+                mailSavePending = true
+                C_Timer.After(0.5, function()
+                    mailSavePending = false
+                    if mailOpen then
+                        CacheMailInbox()
+                    end
+                end)
+            else
+                CacheMailInbox()
+            end
+        end
+    elseif event == "MAIL_CLOSED" then
+        mailOpen = false
     elseif event == "PLAYER_ENTERING_WORLD" then
         LoadUIState()
         if C_Timer and C_Timer.After then
@@ -1333,7 +2046,7 @@ SlashCmdList["WARTABLE"] = function(msg)
         end
     elseif cmd == "help" then
         print("|cff00ff88WarTable v" .. ADDON_VERSION .. " commands:|r")
-        print("  /wartable — Toggle the export window")
+        print("  /wartable — Toggle the export window (paste into an AI chat with web search enabled)")
         print("  /wartable save — Save a full snapshot to WarTableDB")
         print("  /wartable reset — Re-center the export window")
         print("  /wartable help — Show this help message")

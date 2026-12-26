@@ -5,6 +5,32 @@ All notable changes to **WarTable** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-26
+
+### Fixed
+- Fixed recipes (`classID == 9`) and skill books losing `Requires <Profession> (N)`, `Already known`, and crafted item tooltip details inside `ScanBagsDetailed()` (for both bags and cached bank).
+- Preserved non-level `Requires ...` lines, `Already known`, and client red-text requirement locks on consumables/materials (`matsMap`) and special usable items.
+- Preserved slot count tooltip lines (e.g. `10 Slot Bag`) on unequipped bags (`INVTYPE_BAG`).
+- Filtered the `GetSkillLineInfo()` fallback in `GetProfessionsData()` by profession/secondary headers so weapon skills and languages cannot leak into professions.
+- Exported `CURRENCIES` (including `Merchant's Favor`) in `Briefing` + `Standard` mode alongside `Waylaid Crates`.
+
+### Added
+- Deterministic recipe and item requirement evaluation (`[CAN LEARN]`, `[LOCKED: needs <Prof> <N>, have <M>]`, `[LOCKED: requires <Prof> <N> (not learned)]`, `[ALREADY KNOWN]`, and client red-text `LOCKED:` lines) computed directly from tooltips, `professions`, and player level.
+- Dedicated `[Recipes & Books]` subsection in bag and bank exports (with `itemID`, bind tag, status tag, full tooltip details, and vendor value).
+- Structured profession export (`Primary X/2 | Secondary Y/3`), skill modifiers (e.g. `(+15)`), tier labels (`Apprentice`/`Journeyman`/`Expert`/`Artisan`), and `AT CAP!` / `NEAR CAP` warnings.
+- Event-driven `WarTableDB` caches (all `pcall`-guarded and event-safe for `Interface: 16001`):
+  - **Known Recipes** (`TRADE_SKILL_SHOW` / `TRADE_SKILL_LIST_UPDATE` via `C_TradeSkillUI` with legacy fallback)
+  - **Flight Paths** (`TAXIMAP_OPENED`, merged persistently per character)
+  - **Class Trainer Spells & Costs** (`TRAINER_SHOW` / `TRAINER_UPDATE`, with `STALE` level warning when you level up)
+  - **Mailbox Inbox** (`MAIL_SHOW` / `MAIL_INBOX_UPDATE`, tracking gold, COD count, and attached items)
+- `id:<itemID>` on bag/bank gear, recipes, special items, and requirement-gated consumables to improve web-search accuracy across any AI.
+- Total Account Gold sum on `ACCOUNT ALTS:`.
+
+### Improved
+- Hardened the AI coach prompt for **any AI chat with web search enabled**: explicit no-web-search fallback warning, broader *WoW: Forever* source list, dedicated `PROFESSIONS & RECIPES` gating rule, ground-truth-tag priority / `[unverified]` fallback, and updated Swedish terminology rule.
+- Clarified web-search requirement in the `Coach` button tooltip, export status bar, `/wartable help`, and `README.md`.
+- Updated `README.md` structure and cached-data documentation.
+
 ## [1.0.1] - 2026-12-25
 
 ### Fixed

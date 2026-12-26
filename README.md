@@ -16,10 +16,11 @@ WarTable exports a clean, structured snapshot of your character, gear, bags, que
 
 ## Features
 
-- **One-step copy & paste:** Opening `/wartable` (or clicking WarTable in the minimap Addon Compartment) scans your character and highlights the full export text for immediate `Ctrl+C`.
+- **One-step copy & paste:** Opening `/wartable` (or clicking WarTable in the minimap Addon Compartment) scans your character and highlights the full export text for immediate `Ctrl+C`. **Works with any AI chat that has web search enabled** (ChatGPT, Claude, Gemini, Perplexity, etc.).
 - **Token-aware export scope:** Choose exactly what data to include so you only send what matters—with live character and approximate token counts.
-- **Built for *WoW: Forever*:** Tailored AI coach prompt covering *WoW: Forever* specifics (custom zones/dungeons, +5% kill-XP cooked food, Cozy Sleeping Bag, Camping buffs, Craftsman's Writs, Legacy perks).
-- **Persistent account cache (`WarTableDB`):** Automatically caches character snapshots keyed by `Name-Realm` on login/zone/level/gear changes, keeps bank contents up to date while your bank is open, remembers your export button choices, and tracks alts across your account.
+- **Built for *WoW: Forever*:** Tailored, self-contained AI coach prompt covering *WoW: Forever* specifics (40-quest cap, Reagent Bag, custom zones/dungeons, +5% kill-XP cooked food, Cozy Sleeping Bag, Camping buffs, Craftsman's Writs, Waylaid Crates / `Merchant's Favor`, Legacy perks), profession/recipe guardrails, and an explicit warning fallback if an AI lacks live web search.
+- **Deterministic recipe & profession checks:** Evaluates bag and bank recipes directly against your skill rank, character level, and tooltip colors (`[CAN LEARN]`, `[LOCKED: needs ...]`, `[ALREADY KNOWN]`) and flags professions at or near tier caps (`AT CAP!` / `NEAR CAP`).
+- **Persistent account cache (`WarTableDB`):** Automatically caches character snapshots keyed by `Name-Realm` on login/zone/level/gear changes, remembers your export button choices, tracks alts (plus Total Account Gold), and caches data from in-game windows as you open them: bank contents, known recipes, discovered flight paths, class trainer spells & costs, and mailbox gold/items.
 - **Bilingual coaching:** Instructs the AI coach to respond in **English** or **Swedish** (keeping WoW terms in English), or export raw **Data Only** for your own custom prompts.
 
 ## Export Options
@@ -48,13 +49,13 @@ You can also click **WarTable** in the minimap **Addon Compartment** menu to tog
 - Character identity, level, race, class, faction, gold, XP & Rested XP, zone/subzone, Hearthstone
 - Active buffs (with stacks and remaining duration) and temporary weapon enchants
 - Stats read in current form (HP, Mana when applicable, Armor, primary stats, AP/RAP, SP/Heal when applicable, Melee/Ranged/Spell Crit, Haste, Dodge/Parry/Block for Tank/Deep, OutMP5 & CastMP5)
-- Talents, Professions, Reputation, and Currencies
+- Talents, structured Professions (`Primary X/2 | Secondary Y/3`, tier labels, modifiers, `AT CAP!` / `NEAR CAP`), Reputation, and Currencies (including `Merchant's Favor`)
 - Equipped gear with item IDs, item levels, and tooltip details
 - Active quests grouped by zone (`X/40` cap, level, ID, group/tags, objectives, `[COMPLETE]`/`[FAILED]`)
-- Bag space summary (including Reagent Bag check), grey trash summary, equippable bag gear (with subtype, slot, and `req:` level when above player level), quest/usable items/crates/unequipped bags, consumables & materials (with stack vendor value)
+- Bag space summary (including Reagent Bag check), grey trash summary, equippable bag gear (with `id:`, subtype, slot, `req:` level, and unmet-req status), dedicated `[Recipes & Books]` section (with `id:`, `[CAN LEARN]`/`[LOCKED: ...]`/`[ALREADY KNOWN]`, full tooltip details, and vendor value), quest/usable items/crates/unequipped bags (with `id:` and slot count), consumables & materials (preserving `Requires ...` / `Already known` / `LOCKED:` and stack vendor value)
 - Highest-rank trained active spells
-- Structured cached bank contents (updates automatically while your bank is open)
-- Unread mail indicator and account alts from `WarTableDB` (with last-updated date)
+- Event-driven cached data (updates automatically when you open each window): bank contents (structured, including `[Recipes & Books]`), known profession recipes, discovered flight paths, class trainer unlearned spells & costs (with `STALE` level warning), and mailbox gold/COD/items
+- Unread mail indicator and account alts from `WarTableDB` (with last-updated date and Total Account Gold)
 
 ## Installation
 
@@ -73,7 +74,7 @@ WarTable is currently submitted to CurseForge for review/approval.
 
 ```
 .
-├── WarTable.toc        # Addon manifest (Interface 16001, v1.0.1)
+├── WarTable.toc        # Addon manifest (Interface 16001, v1.1.0)
 ├── WarTable.lua        # Core addon logic, scanner, prompt builder, and UI
 ├── assets/
 │   ├── icon.png        # Project logo
