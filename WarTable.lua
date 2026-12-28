@@ -1,5 +1,5 @@
 local ADDON_NAME = ...
-local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.1"
+local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.2"
 
 local QUEST_LOG_CAP = 40
 
@@ -1794,14 +1794,14 @@ local function BuildPromptExport(forceRescan)
     local promptLines = {}
     local function addPrompt(s) table.insert(promptLines, s) end
 
-    addPrompt("ROLE: Act as a concise, factual min-max coach for World of Warcraft: Forever.")
+    addPrompt("ROLE: Act as a concrete, factual, scannable min-max coach for World of Warcraft: Forever (short bullets, specific zone/hub/quest names and level brackets—no fluff).")
     addPrompt("PLAYER INTENT / SPEC GOAL: " .. goalFull)
     addPrompt(isSv
         and "LANGUAGE: Answer strictly in Swedish (keep WoW item, quest, spell, profession, recipe, buff, talent, and zone names in English)."
         or "LANGUAGE: Answer in English.")
     addPrompt("RULES:")
     addPrompt("1. Search current web sources for WoW: Forever (e.g. Wowhead, Warcraft Tavern, Icy Veins, Method, Warperia, Mobalytics, classicwowforever.com) before advising. If you do NOT have live web search access, say so clearly at the top and warn before giving WoW: Forever-specific advice instead of guessing. Do NOT assume 2004 Vanilla, SoD, or Retail mechanics without verifying WoW: Forever specifics (40-quest cap, Reagent Bag, custom zones/dungeons, +5% kill-XP cooked food, Cozy Sleeping Bag 3-stack buff, profession Camping buffs, Craftsman's Writs, Waylaid Crates / Merchant's Favor, Legacy perks).")
-    addPrompt("2. Respect PLAYER INTENT above (do not advise respeccing away from their chosen role if they picked 'Keep Current Spec' or a dungeon role). Trust exported ground-truth tags ([CAN LEARN], [LOCKED: ...], [ALREADY KNOWN], req:N, [FAILED], AT CAP!, STATS form) over memory. Stick strictly to the exported sections below; do NOT ask for screenshots, and if data is missing (e.g. uncached bank/recipes, missing requirement), say so explicitly or mark claims [unverified].")
+    addPrompt("2. Respect PLAYER INTENT above (do not advise respeccing away from their chosen role if they picked 'Keep Current Spec' or a dungeon role). Treat exported data as ground truth for character state ([CAN LEARN], [LOCKED: ...], [ALREADY KNOWN], req:N, [FAILED], AT CAP!, STATS form); do NOT invent vendor/AH values (use exported vendor: tags) or ask for screenshots. Do NOT limit route advice to LOC or ACTIVE QUESTS—actively search for better zones, hubs, quest chains, and custom WoW: Forever content outside the log. If data is missing, say so explicitly or mark claims [unverified].")
     addPrompt("3. PROFESSIONS & RECIPES: Never advise learning, crafting, training, or using a recipe/rank/item unless the player's exported PROFESSIONS skill and CHAR level meet its requirement (or it is tagged [CAN LEARN]). WoW: Forever uses Apprentice (1-75), Journeyman (75-150), Expert (150-225), and Artisan (225-300) caps with profession-specific level, book, and quest unlocks—verify before advising.")
 
     local extras = {}
@@ -1836,9 +1836,9 @@ local function BuildPromptExport(forceRescan)
         elseif snap.level >= 40 then
             goldGoal = "level 60 Journeyman Riding / epic mount & core training"
         end
-        addPrompt("4. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. ", (b) Respect [CAN LEARN] / [LOCKED: ...] / [ALREADY KNOWN] on recipes, (c) Check bag & Reagent Bag upgrade priority and flag profession bottlenecks/caps relative to level " .. snap.level .. ".")
+        addPrompt("4. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. " (note: Waylaid Crates require ANY ONE listed bundle, not all), (b) Respect [CAN LEARN] / [LOCKED: ...] / [ALREADY KNOWN] on recipes, (c) Check bag & Reagent Bag upgrade priority (only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...)) and flag profession bottlenecks/caps relative to level " .. snap.level .. ".")
     else
-        addPrompt("4. FOCUS (Session Briefing): Deliver 4 concise sections: (1) Best Immediate XP Move & Route (rate High/Med/Low value weighing Rested XP & quest cluster density vs travel time; apply 'all quests once at mid-level' for dungeons), (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks), (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. ", (4) Gold & Profession Discipline (respect recipe tags & AT CAP!/NEAR CAP flags).")
+        addPrompt("4. FOCUS (Session Briefing): Deliver 4 actionable sections: (1) Next Move & Route Options (next 1-3 levels; do NOT assume the player wants to stay in LOC): Compare (A) Best local / same-continent move, (B) Best zone or continent pivot (weighing fresh quest density & level brackets vs travel time via LOC, Hearth, CACHED FLIGHT PATHS, boats/zeppelins, and class travel spells such as Teleport: Moonglade / Astral Recall / portals), and (C) Dungeon batch (only when stacking quests once at mid-level). Pick one winner and end with a numbered Step 1 -> Step 2 -> Step 3 plan naming exact hubs, pickups, and turn-in order. (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks). (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. " (only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...); Waylaid Crates require ONE listed bundle, not all). (4) Gold & Profession Discipline (respect recipe tags & AT CAP!/NEAR CAP flags).")
     end
 
     if #extras > 0 then

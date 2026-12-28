@@ -5,6 +5,12 @@ All notable changes to **WarTable** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-28
+
+### Improved
+- Upgraded `ROLE`, `Rule 2`, and `Session Briefing` prompt to avoid locking recommendations to the player's current zone (`LOC`) or existing `ACTIVE QUESTS`: separates character ground truth from world/route research, shifts routing horizon to the next 1–3 levels, requires comparing (A) local/same-continent, (B) zone/continent pivot (weighing `LOC`, `Hearth`, flight paths, boats/zeppelins, and class travel spells), and (C) dungeon batch, and ends with a concrete `Step 1 -> Step 2 -> Step 3` plan.
+- Added prompt guardrails against inventing vendor/AH totals (use exported `vendor:` tags), misreading `Waylaid Crate` bundle lists (ONE bundle, not all), and suggesting smaller bags than the player's smallest equipped bag in `BAGS (bags: ...)` (in both `Briefing` and `Bags & Gold`).
+
 ## [1.1.1] - 2026-12-28
 
 ### Fixed
