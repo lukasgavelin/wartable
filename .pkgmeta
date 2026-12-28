@@ -8,3 +8,4 @@ ignore:
   - assets
   - README.md
   - CHANGELOG.md
+  - TODO.md
