@@ -5,6 +5,12 @@ All notable changes to **WarTable** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-28
+
+### Improved
+- Instructed `Session Briefing` to verify actual turn-in zones/NPCs for `[COMPLETE]` quests via web search instead of assuming the quest-log zone header matches the turn-in location.
+- Asked both `Session Briefing` and `Bags & Gold` to report counts for each `Waylaid Crate` bundle option rather than checking only one material.
+
 ## [1.1.2] - 2026-12-28
 
 ### Improved
