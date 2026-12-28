@@ -1,5 +1,5 @@
 local ADDON_NAME = ...
-local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.3"
+local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.4"
 
 local QUEST_LOG_CAP = 40
 
@@ -450,10 +450,56 @@ local function GetGear(withTooltips)
     return gear
 end
 
+local function GetQuestTurnInHint(qid, questLogIndex, selectionState)
+    local hint = ""
+    if C_QuestLog and C_QuestLog.GetNextWaypointText and qid > 0 then
+        local ok, wp = pcall(C_QuestLog.GetNextWaypointText, qid)
+        if ok and wp and wp ~= "" then hint = CleanText(wp) end
+    end
+    if hint == "" and qid > 0 then
+        local canSelect = (C_QuestLog and C_QuestLog.SetSelectedQuest) or SelectQuestLogEntry
+        if canSelect then
+            if not selectionState.saved then
+                selectionState.saved = true
+                if C_QuestLog and C_QuestLog.GetSelectedQuest then
+                    local ok, sel = pcall(C_QuestLog.GetSelectedQuest)
+                    if ok then selectionState.qid = sel end
+                end
+                if GetQuestLogSelection then
+                    local ok, idx = pcall(GetQuestLogSelection)
+                    if ok then selectionState.idx = idx end
+                end
+            end
+            selectionState.dirty = true
+            if C_QuestLog and C_QuestLog.SetSelectedQuest then
+                pcall(C_QuestLog.SetSelectedQuest, qid)
+            elseif SelectQuestLogEntry then
+                pcall(SelectQuestLogEntry, questLogIndex)
+            end
+        end
+        if GetQuestLogCompletionText then
+            local ok, ct = pcall(GetQuestLogCompletionText)
+            if (not ok or not ct or ct == "") and questLogIndex then
+                ok, ct = pcall(GetQuestLogCompletionText, questLogIndex)
+            end
+            if ok and ct and ct ~= "" then hint = CleanText(ct) end
+        end
+        if hint == "" and GetQuestLogQuestText then
+            local ok, _, objText = pcall(GetQuestLogQuestText)
+            if ok and objText and objText ~= "" then hint = CleanText(objText) end
+        end
+    end
+    if #hint > 180 then
+        hint = hint:sub(1, 177) .. "..."
+    end
+    return hint
+end
+
 local function GetQuests()
     local quests = {}
     local currentHeader = ""
     local numQuests = nil
+    local selectionState = { saved = false, dirty = false, qid = nil, idx = nil }
     if C_QuestLog and C_QuestLog.GetNumQuestLogEntries then
         local numEntries, totalQuests = C_QuestLog.GetNumQuestLogEntries()
         numQuests = totalQuests
@@ -489,7 +535,8 @@ local function GetQuests()
                     if failed then
                         statusStr = " [FAILED]"
                     elseif done then
-                        statusStr = " [COMPLETE]"
+                        local turnIn = SafeCall(function() return GetQuestTurnInHint(qid, i, selectionState) end, "")
+                        statusStr = (turnIn and turnIn ~= "") and (" [COMPLETE] {Turn-in: " .. turnIn .. "}") or " [COMPLETE]"
                     elseif #objParts > 0 then
                         statusStr = " {" .. table.concat(objParts, ", ") .. "}"
                     end
@@ -499,6 +546,13 @@ local function GetQuests()
                     })
                 end
             end
+        end
+    end
+    if selectionState.dirty then
+        if C_QuestLog and C_QuestLog.SetSelectedQuest and selectionState.qid and selectionState.qid > 0 then
+            pcall(C_QuestLog.SetSelectedQuest, selectionState.qid)
+        elseif SelectQuestLogEntry and selectionState.idx then
+            pcall(SelectQuestLogEntry, selectionState.idx)
         end
     end
     return quests, numQuests
@@ -1802,7 +1856,7 @@ local function BuildPromptExport(forceRescan)
     addPrompt("RULES:")
     addPrompt("1. Search current web sources for WoW: Forever (e.g. Wowhead, Warcraft Tavern, Icy Veins, Method, Warperia, Mobalytics, classicwowforever.com) before advising. If you do NOT have live web search access, say so clearly at the top and warn before giving WoW: Forever-specific advice instead of guessing. Do NOT assume 2004 Vanilla, SoD, or Retail mechanics without verifying WoW: Forever specifics (40-quest cap, Reagent Bag, custom zones/dungeons, +5% kill-XP cooked food, Cozy Sleeping Bag 3-stack buff, profession Camping buffs, Craftsman's Writs, Waylaid Crates / Merchant's Favor, Legacy perks).")
     addPrompt("2. Respect PLAYER INTENT above (do not advise respeccing away from their chosen role if they picked 'Keep Current Spec' or a dungeon role). Treat exported data as ground truth for character state ([CAN LEARN], [LOCKED: ...], [ALREADY KNOWN], req:N, [FAILED], AT CAP!, STATS form); do NOT invent vendor/AH values (use exported vendor: tags) or ask for screenshots. Do NOT limit route advice to LOC or ACTIVE QUESTS—actively search for better zones, hubs, quest chains, and custom WoW: Forever content outside the log. If data is missing, say so explicitly or mark claims [unverified].")
-    addPrompt("3. PROFESSIONS & RECIPES: Never advise learning, crafting, training, or using a recipe/rank/item unless the player's exported PROFESSIONS skill and CHAR level meet its requirement (or it is tagged [CAN LEARN]). WoW: Forever uses Apprentice (1-75), Journeyman (75-150), Expert (150-225), and Artisan (225-300) caps with profession-specific level, book, and quest unlocks—verify before advising.")
+    addPrompt("3. PROFESSIONS & RECIPES: Never advise learning, crafting, training, or using a recipe/rank/item unless the player's exported PROFESSIONS skill and CHAR level meet its requirement (or it is tagged [CAN LEARN]). WoW: Forever uses Apprentice (1-75), Journeyman (75-150), Expert (150-225), and Artisan (225-300) caps with profession-specific level, book, and quest unlocks—verify before advising. Only label a profession AT CAP or NEAR CAP if that tag is exported.")
 
     local extras = {}
     if hasSpells then
@@ -1828,7 +1882,7 @@ local function BuildPromptExport(forceRescan)
     end
 
     if mode == "gear" then
-        addPrompt("4. FOCUS (Gear & Spec Audit): (a) Evaluate talent synergy & next 5 talent points for " .. goalFull .. ", (b) Compare EQUIPPED GEAR vs Equippable Gear in Bags slot-by-slot using the exported tooltip stats, (c) Flag empty/lagging slots and the easiest Forever quest/dungeon/reputation upgrades near level " .. snap.level .. ".")
+        addPrompt("4. FOCUS (Gear & Spec Audit): (a) Evaluate talent synergy & next 5 talent points for " .. goalFull .. ", (b) Compare EQUIPPED GEAR vs Equippable Gear in Bags slot-by-slot using the exported tooltip stats (if MainHand is Two-Hand, ignore empty OffHand), (c) Flag empty/lagging slots and the easiest Forever quest/dungeon/reputation upgrades near level " .. snap.level .. ".")
     elseif mode == "economy" then
         local goldGoal = "level 40 Apprentice Riding & core training"
         if snap.level >= 60 then
@@ -1836,9 +1890,9 @@ local function BuildPromptExport(forceRescan)
         elseif snap.level >= 40 then
             goldGoal = "level 60 Journeyman Riding / epic mount & core training"
         end
-        addPrompt("4. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. " (note: Waylaid Crates require ANY ONE listed bundle, not all—report counts for each bundle option), (b) Respect [CAN LEARN] / [LOCKED: ...] / [ALREADY KNOWN] on recipes, (c) Check bag & Reagent Bag upgrade priority (only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...)) and flag profession bottlenecks/caps relative to level " .. snap.level .. ".")
+        addPrompt("4. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. " (note: Waylaid Crates require ANY ONE listed bundle, not all—report counts for each bundle option; never sell profession tools like Skinning Knife held in bags), (b) Respect [CAN LEARN] / [LOCKED: ...] / [ALREADY KNOWN] on recipes, (c) Check bag & Reagent Bag upgrade priority (only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...)) and flag profession bottlenecks/caps relative to level " .. snap.level .. ".")
     else
-        addPrompt("4. FOCUS (Session Briefing): Deliver 4 actionable sections: (1) Next Move & Route Options (next 1-3 levels; do NOT assume the player wants to stay in LOC): Compare (A) Best local / same-continent move, (B) Best zone or continent pivot (weighing fresh quest density & level brackets vs travel time via LOC, Hearth, CACHED FLIGHT PATHS, boats/zeppelins, and class travel spells such as Teleport: Moonglade / Astral Recall / portals), and (C) Dungeon batch (only when stacking quests once at mid-level). Verify actual turn-in zones/NPCs for [COMPLETE] quests via web search—do NOT assume the quest-log header matches the turn-in zone. Pick one winner and end with a numbered Step 1 -> Step 2 -> Step 3 plan naming exact hubs, pickups, and turn-in order. (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks). (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. " (only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...); Waylaid Crates require ONE listed bundle, not all—report counts for each bundle option). (4) Gold & Profession Discipline (respect recipe tags & AT CAP!/NEAR CAP flags).")
+        addPrompt("4. FOCUS (Session Briefing): Deliver 4 actionable sections: (1) Next Move & Route Options (next 1-3 levels; do NOT assume the player wants to stay in LOC): Compare (A) Best local / same-continent move, (B) Best zone or continent pivot (weighing fresh quest density & level brackets vs travel time via LOC, Hearth, CACHED FLIGHT PATHS, boats/zeppelins, and class travel spells such as Teleport: Moonglade / Astral Recall / portals), and (C) Dungeon batch (only when stacking quests once at mid-level). Trust exported {Turn-in: ...} lines on [COMPLETE] quests and verify via web search when absent—do NOT assume the quest-log header matches the turn-in zone. Pick one winner and end with a numbered Step 1 -> Step 2 -> Step 3 plan naming exact hubs, pickups, and turn-in order. (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks). (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. " (if MainHand is Two-Hand, ignore empty OffHand; only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...); Waylaid Crates require ONE listed bundle, not all—report counts for each bundle option). (4) Gold & Profession Discipline (respect recipe tags & AT CAP!/NEAR CAP flags; never sell profession tools like Skinning Knife held in bags).")
     end
 
     if #extras > 0 then

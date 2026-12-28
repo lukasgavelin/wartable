@@ -5,10 +5,14 @@ All notable changes to **WarTable** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.4] - 2026-12-28
 
-### Changed
-- Updated `README.md` with CurseForge availability, `v1.1.2`–`v1.1.3` route-pivot and guardrail features, an Automatic Window Caches overview table, and `.toc` update/restart guidance.
+### Added
+- Appended `{Turn-in: ...}` text directly to `[COMPLETE]` quests in `ACTIVE QUESTS` (reading `C_QuestLog.GetNextWaypointText`, `GetQuestLogCompletionText`, or `GetQuestLogQuestText` objectives while safely saving and restoring the player's selected quest), preventing cross-continent routing errors on breadcrumb quests whose quest-log header differs from the turn-in zone.
+
+### Improved
+- Updated prompt guardrails to trust exported `{Turn-in: ...}` lines, ignore empty `OffHand` when `MainHand` is `Two-Hand`, never advise vendoring profession tools like `Skinning Knife` kept in bags, and only label professions `AT CAP` / `NEAR CAP` when that tag is exported.
+- Refreshed `README.md` with CurseForge availability, route-pivot and guardrail features, an Automatic Window Caches overview table, and `.toc` update/restart guidance.
 
 ## [1.1.3] - 2026-12-28
 

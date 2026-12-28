@@ -52,7 +52,7 @@ You can also click **WarTable** in the minimap **Addon Compartment** menu to tog
 - Stats read in current form (HP, Mana when applicable, Armor, primary stats, AP/RAP, SP/Heal when applicable, Melee/Ranged/Spell Crit, Haste, Dodge/Parry/Block for Tank/Deep, OutMP5 & CastMP5)
 - Talents, structured Professions (`Primary X/2 | Secondary Y/3`, tier labels, modifiers, `AT CAP!` / `NEAR CAP`), Reputation, and Currencies (including `Merchant's Favor`)
 - Equipped gear with item IDs, item levels, and tooltip details
-- Active quests grouped by zone (`X/40` cap, level, ID, group/tags, objectives, `[COMPLETE]`/`[FAILED]`)
+- Active quests grouped by zone (`X/40` cap, level, ID, group/tags, objectives, `[COMPLETE]` with `{Turn-in: ...}` text when available, `[FAILED]`)
 - Bag space summary (including Reagent Bag check), grey trash summary, equippable bag gear (with `id:`, subtype, slot, and unmet-req status such as `LOCKED: req lvl ...` or `One-Hand (Mace)`), dedicated `[Recipes & Books]` section (with `id:`, `[CAN LEARN]`/`[LOCKED: ...]`/`[ALREADY KNOWN]`, full tooltip details, and vendor value), quest/usable items/crates/unequipped bags (with `id:` and slot count), consumables & materials (preserving `Requires ...` / `Already known` / `LOCKED:`, `id:` only on locked or non-level-gated items, and stack vendor value)
 - Highest-rank trained active spells
 - Event-driven cached data (see table below), unread mail indicator, and account alts from `WarTableDB` (with last-updated date and Total Account Gold)
@@ -86,7 +86,7 @@ Available on CurseForge (**WarTable** by *Mrwindle*), or install manually from G
 
 ```
 .
-├── WarTable.toc        # Addon manifest (Interface 16001, v1.1.3)
+├── WarTable.toc        # Addon manifest (Interface 16001, v1.1.4)
 ├── WarTable.lua        # Core addon logic, scanner, prompt builder, and UI
 ├── assets/
 │   ├── icon.png        # Project logo
