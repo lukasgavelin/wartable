@@ -1,5 +1,5 @@
 local ADDON_NAME = ...
-local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.0"
+local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.1"
 
 local QUEST_LOG_CAP = 40
 
@@ -20,6 +20,7 @@ SafeRegisterEvent("TRADE_SKILL_LIST_UPDATE")
 SafeRegisterEvent("TAXIMAP_OPENED")
 SafeRegisterEvent("TRAINER_SHOW")
 SafeRegisterEvent("TRAINER_UPDATE")
+SafeRegisterEvent("TRAINER_CLOSED")
 SafeRegisterEvent("MAIL_SHOW")
 SafeRegisterEvent("MAIL_INBOX_UPDATE")
 SafeRegisterEvent("MAIL_CLOSED")
@@ -30,6 +31,8 @@ local cachedSnap = nil
 local bankOpen = false
 local bankSavePending = false
 local recipeSavePending = false
+local trainerOpen = false
+local trainerAnnounced = false
 local trainerSavePending = false
 local mailSavePending = false
 local mailOpen = false
@@ -192,8 +195,8 @@ local function ParseTooltipData(tip)
                 info.bind = "BoP"
             elseif not info.bind and low == "quest item" then
                 info.bind = "Quest"
-            elseif low:find("^durability ") or low:find("^sell price") or low:find("^<right click") or combined:find("^\"[^\"]+\"$") then
-                -- Skip noise and flavor quotes
+            elseif low:find("^durability ") or low:find("^sell price") or low:find("^<right click") or low:find("retrieving item information") or low:find("^retrieving ") or combined:find("^\"[^\"]+\"$") then
+                -- Skip noise, uncached placeholders, and flavor quotes
             else
                 local isKnownLine = (low == "already known") or low:find("^already known")
                 if isKnownLine then
@@ -211,9 +214,9 @@ local function ParseTooltipData(tip)
                     table.insert(info.details, combined)
                 end
                 if not isKnownLine and IsRedColor(line.leftColor) and left ~= "" then
-                    table.insert(info.unmetLines, left)
+                    table.insert(info.unmetLines, right ~= "" and combined or left)
                 elseif IsRedColor(line.rightColor) and right ~= "" and not leftLow:find("^durability") then
-                    table.insert(info.unmetLines, right)
+                    table.insert(info.unmetLines, left ~= "" and combined or right)
                 end
             end
         end
@@ -870,6 +873,7 @@ local function ScanBagsDetailed(bagList, deepTooltips, profLookup)
                 elseif meta.equipLoc and meta.equipLoc ~= "" and meta.equipLoc ~= "INVTYPE_NON_EQUIP_IGNORE" and meta.equipLoc ~= "INVTYPE_NON_EQUIP" then
                     local tip = deepTooltips and GetTooltipForBagItem(bag, slot, link) or { details = {} }
                     local status = deepTooltips and EvaluateItemStatus(meta, tip, profLookup, playerLevel, false) or nil
+                    local hasStatusReqLvl = status and status:find("req lvl ", 1, true)
                     local metaParts = {}
                     if idTag then table.insert(metaParts, idTag) end
                     if tip.bind then table.insert(metaParts, tip.bind) end
@@ -880,7 +884,7 @@ local function ScanBagsDetailed(bagList, deepTooltips, profLookup)
                         table.insert(metaParts, slotLabel)
                     end
                     table.insert(metaParts, "ilvl:" .. (meta.ilvl or 0))
-                    if meta.reqLevel and meta.reqLevel > playerLevel then
+                    if meta.reqLevel and meta.reqLevel > playerLevel and not hasStatusReqLvl then
                         table.insert(metaParts, "req:" .. meta.reqLevel)
                     end
                     if stackVendor > 0 then
@@ -898,10 +902,11 @@ local function ScanBagsDetailed(bagList, deepTooltips, profLookup)
                     if isRecipe then
                         if not recipesMap[name] then
                             local status = deepTooltips and EvaluateItemStatus(meta, tip, profLookup, playerLevel, true) or nil
+                            local hasStatusReqLvl = status and status:find("req lvl ", 1, true)
                             local noteParts = {}
                             if idTag then table.insert(noteParts, idTag) end
                             if tip.bind then table.insert(noteParts, tip.bind) end
-                            if meta.reqLevel and meta.reqLevel > playerLevel then
+                            if meta.reqLevel and meta.reqLevel > playerLevel and not hasStatusReqLvl then
                                 table.insert(noteParts, "req:" .. meta.reqLevel)
                             end
                             local detailParts = {}
@@ -944,24 +949,29 @@ local function ScanBagsDetailed(bagList, deepTooltips, profLookup)
                     else
                         if not matsMap[name] then
                             local status = deepTooltips and EvaluateItemStatus(meta, tip, profLookup, playerLevel, false) or nil
+                            local hasStatusReqLvl = status and status:find("req lvl ", 1, true)
+                            local nonLevelReqs = {}
+                            for _, r in ipairs(tip.reqLines or {}) do
+                                if not r:lower():find("^requires level %d+$") then
+                                    table.insert(nonLevelReqs, r)
+                                end
+                            end
                             local metaTags = {}
                             if tip.bind == "Soulbound" or tip.bind == "Account Bound" then
                                 table.insert(metaTags, tip.bind)
                             end
-                            if meta.reqLevel and meta.reqLevel > playerLevel then
+                            if meta.reqLevel and meta.reqLevel > playerLevel and not hasStatusReqLvl then
                                 table.insert(metaTags, "req:" .. meta.reqLevel)
                             end
                             if status then
                                 table.insert(metaTags, status)
                                 if idTag then table.insert(metaTags, 1, idTag) end
-                            elseif tip.reqLines and #tip.reqLines > 0 and idTag then
+                            elseif #nonLevelReqs > 0 and idTag then
                                 table.insert(metaTags, 1, idTag)
                             end
                             local detailParts = {}
-                            for _, r in ipairs(tip.reqLines or {}) do
-                                if not r:lower():find("^requires level %d+$") then
-                                    table.insert(detailParts, r)
-                                end
+                            for _, r in ipairs(nonLevelReqs) do
+                                table.insert(detailParts, r)
                             end
                             for _, u in ipairs(tip.useLines or {}) do
                                 table.insert(detailParts, u)
@@ -1171,9 +1181,19 @@ local function CacheFlightPaths()
     return true, added, total
 end
 
+local TRAINER_STATES = {
+    available = true,
+    unavailable = true,
+    used = true,
+    header = true,
+}
+
 local function CacheTrainerSpells()
     if not (GetNumTrainerServices and GetTrainerServiceInfo) then return false end
-    if IsTradeskillTrainer and IsTradeskillTrainer() then return false end
+    if IsTradeskillTrainer then
+        local ok, isTS = pcall(IsTradeskillTrainer)
+        if ok and isTS then return false end
+    end
     local entry = EnsureCurrentDBEntry()
     if not entry then return false end
 
@@ -1182,20 +1202,54 @@ local function CacheTrainerSpells()
 
     local available = {}
     local unavailable = {}
+    local sample = nil
     for i = 1, num do
-        local name, subName, category = GetTrainerServiceInfo(i)
-        if name and name ~= "" and (category == "available" or category == "unavailable") then
-            local cost = (GetTrainerServiceCost and GetTrainerServiceCost(i)) or 0
-            local reqLvl = (GetTrainerServiceLevelReq and GetTrainerServiceLevelReq(i)) or 0
-            local label = (subName and subName ~= "") and string.format("%s (%s)", name, subName) or name
-            local parts = {}
-            if reqLvl > 0 and category == "unavailable" then table.insert(parts, "lvl:" .. reqLvl) end
-            if cost > 0 then table.insert(parts, FormatMoney(cost)) end
-            local formatted = (#parts > 0) and (label .. " [" .. table.concat(parts, ", ") .. "]") or label
-            if category == "available" then
-                table.insert(available, formatted)
-            else
-                table.insert(unavailable, formatted)
+        local ok, v1, v2, v3, v4, v5, v6 = pcall(GetTrainerServiceInfo, i)
+        if ok and v1 and v1 ~= "" then
+            if not sample then
+                sample = string.format("%s | %s | %s | %s | %s | %s",
+                    tostring(v1), tostring(v2), tostring(v3), tostring(v4), tostring(v5), tostring(v6))
+            end
+            local name, subName, category, fallbackReqLvl = v1, nil, nil, 0
+            local s2 = type(v2) == "string" and v2:lower() or nil
+            local s3 = type(v3) == "string" and v3:lower() or nil
+            local s6 = type(v6) == "string" and v6:lower() or nil
+            if s3 and TRAINER_STATES[s3] then
+                -- Classic signature: name, subName, category, isExpanded
+                subName = (type(v2) == "string" and v2) or nil
+                category = s3
+            elseif s2 and TRAINER_STATES[s2] then
+                -- Modern/alt signature: name, serviceType, texture, reqLevel, subText, category
+                category = s2
+                subName = (type(v5) == "string" and v5) or nil
+                fallbackReqLvl = tonumber(v4) or 0
+            elseif s6 and TRAINER_STATES[s6] then
+                category = s6
+                subName = (type(v5) == "string" and v5) or nil
+                fallbackReqLvl = tonumber(v4) or 0
+            end
+
+            if category == "available" or category == "unavailable" then
+                local cost = 0
+                if GetTrainerServiceCost then
+                    local cOk, cVal = pcall(GetTrainerServiceCost, i)
+                    if cOk and tonumber(cVal) then cost = tonumber(cVal) end
+                end
+                local reqLvl = fallbackReqLvl
+                if GetTrainerServiceLevelReq then
+                    local lOk, lVal = pcall(GetTrainerServiceLevelReq, i)
+                    if lOk and tonumber(lVal) and tonumber(lVal) > 0 then reqLvl = tonumber(lVal) end
+                end
+                local label = (subName and subName ~= "") and string.format("%s (%s)", name, subName) or name
+                local parts = {}
+                if reqLvl > 0 and category == "unavailable" then table.insert(parts, "lvl:" .. reqLvl) end
+                if cost > 0 then table.insert(parts, FormatMoney(cost)) end
+                local formatted = (#parts > 0) and (label .. " [" .. table.concat(parts, ", ") .. "]") or label
+                if category == "available" then
+                    table.insert(available, formatted)
+                else
+                    table.insert(unavailable, formatted)
+                end
             end
         end
     end
@@ -1206,9 +1260,11 @@ local function CacheTrainerSpells()
         available = available,
         unavailable = unavailable,
     }
+    entry.trainerServiceCount = num
+    entry.trainerRawSample = (#available == 0 and #unavailable == 0) and sample or nil
     entry.trainerLevel = (UnitLevel and UnitLevel("player")) or 0
     entry.trainerUpdated = date("%Y-%m-%d %H:%M")
-    return true, #available, #unavailable
+    return true, #available, #unavailable, num
 end
 
 local function CacheMailInbox()
@@ -1287,7 +1343,7 @@ local function GetAccountAlts(currentKey)
             altCopper = altCopper + c
             table.insert(alts, string.format("%s (Lvl %d %s, %s%s%s)",
                 altKey, altData.level, altData.class or "?", altData.moneyStr or ((altData.gold or 0) .. "g"),
-                #aProfs > 0 and (", " .. table.concat(aProfs, "/")) or "", dateStr))
+                #aProfs > 0 and (", " .. table.concat(aProfs, ", ")) or "", dateStr))
         end
     end
     table.sort(alts)
@@ -1385,6 +1441,8 @@ local function CollectSnapshot(deepMode, isBankEvent)
         flightPaths = existing.flightPaths,
         flightPathsUpdated = existing.flightPathsUpdated,
         trainerSpells = existing.trainerSpells,
+        trainerServiceCount = existing.trainerServiceCount,
+        trainerRawSample = existing.trainerRawSample,
         trainerLevel = existing.trainerLevel,
         trainerUpdated = existing.trainerUpdated,
         mail = existing.mail,
@@ -1447,7 +1505,7 @@ local function BuildPromptExport(forceRescan)
     local hasSpells  = incSpells and snap.spells and #snap.spells > 0
     local hasTrainer = incTrainer and type(snap.trainerSpells) == "table"
         and ((snap.trainerSpells.available and #snap.trainerSpells.available > 0)
-            or (snap.trainerSpells.unavailable and #snap.trainerSpells.unavailable > 0))
+            or (isDeep and snap.trainerSpells.unavailable and #snap.trainerSpells.unavailable > 0))
     local hasKnownRec = incKnownRec and type(snap.knownRecipes) == "table" and next(snap.knownRecipes) ~= nil
     local fpList = {}
     if incFlightP and type(snap.flightPaths) == "table" then
@@ -1621,11 +1679,34 @@ local function BuildPromptExport(forceRescan)
             addData("  [Available]: " .. table.concat(snap.trainerSpells.available, ", "))
         end
         if isDeep and snap.trainerSpells.unavailable and #snap.trainerSpells.unavailable > 0 then
-            addData("  [Unavailable]: " .. table.concat(snap.trainerSpells.unavailable, ", "))
+            local maxLvl = (snap.level or 0) + 10
+            local shownUnavail = {}
+            local hiddenUnavail = 0
+            for _, u in ipairs(snap.trainerSpells.unavailable) do
+                local reqLvl = tonumber(u:match("%[lvl:(%d+)"))
+                if not reqLvl or reqLvl <= maxLvl then
+                    table.insert(shownUnavail, u)
+                else
+                    hiddenUnavail = hiddenUnavail + 1
+                end
+            end
+            if #shownUnavail > 0 then
+                local suffix = hiddenUnavail > 0 and string.format(" (+%d higher-level spell(s) hidden)", hiddenUnavail) or ""
+                local label = hiddenUnavail > 0 and "  [Unavailable (next 10 lvls)]: " or "  [Unavailable]: "
+                addData(label .. table.concat(shownUnavail, ", ") .. suffix)
+            elseif hiddenUnavail > 0 then
+                addData(string.format("  [Unavailable]: %d higher-level spell(s) hidden (all > lvl %d)", hiddenUnavail, maxLvl))
+            end
         end
     elseif incTrainer and isDeep then
         addData("")
-        addData("CACHED CLASS TRAINER: Not scanned yet (visit a class trainer once to cache unlearned spells & costs).")
+        if type(snap.trainerSpells) == "table" then
+            local diag = snap.trainerRawSample and (" | sample: " .. snap.trainerRawSample) or ""
+            addData(string.format("CACHED CLASS TRAINER (updated %s): 0 available/unavailable of %d service(s)%s",
+                snap.trainerUpdated or "?", snap.trainerServiceCount or 0, diag))
+        else
+            addData("CACHED CLASS TRAINER: Not scanned yet (visit a class trainer once to cache unlearned spells & costs).")
+        end
     end
     if hasKnownRec then
         addData("")
@@ -1663,6 +1744,13 @@ local function BuildPromptExport(forceRescan)
         if (m.codCount or 0) > 0 then table.insert(mParts, m.codCount .. " COD") end
         if m.items and #m.items > 0 then table.insert(mParts, "items: " .. table.concat(m.items, ", ")) end
         addData(string.format("CACHED MAILBOX (updated %s): %s", snap.mailUpdated or "?", table.concat(mParts, " | ")))
+    elseif incMail and isDeep then
+        addData("")
+        if type(snap.mail) == "table" then
+            addData(string.format("CACHED MAILBOX (updated %s): Empty", snap.mailUpdated or "?"))
+        else
+            addData("CACHED MAILBOX: Not scanned yet (open a mailbox once to cache pending gold/items).")
+        end
     end
     if hasBank then
         addData("")
@@ -1985,18 +2073,39 @@ frame:SetScript("OnEvent", function(_, event)
         if ok and added and added > 0 then
             print(string.format("|cff00ff88WarTable:|r Cached %d new flight path(s) (%d total).", added, total))
         end
-    elseif event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" then
+    elseif event == "TRAINER_SHOW" then
+        trainerOpen = true
+        trainerAnnounced = false
+        local ok, avail, unavail, total = CacheTrainerSpells()
+        if ok then
+            trainerAnnounced = true
+            print(string.format("|cff00ff88WarTable:|r Class trainer cached (%d available, %d unavailable / %d services).", avail or 0, unavail or 0, total or 0))
+        end
+    elseif event == "TRAINER_UPDATE" then
         if not trainerSavePending then
             if C_Timer and C_Timer.After then
                 trainerSavePending = true
-                C_Timer.After(0.4, function()
+                C_Timer.After(0.3, function()
                     trainerSavePending = false
-                    CacheTrainerSpells()
+                    if trainerOpen then
+                        local ok, avail, unavail, total = CacheTrainerSpells()
+                        if ok and not trainerAnnounced then
+                            trainerAnnounced = true
+                            print(string.format("|cff00ff88WarTable:|r Class trainer cached (%d available, %d unavailable / %d services).", avail or 0, unavail or 0, total or 0))
+                        end
+                    end
                 end)
             else
-                CacheTrainerSpells()
+                local ok, avail, unavail, total = CacheTrainerSpells()
+                if ok and not trainerAnnounced then
+                    trainerAnnounced = true
+                    print(string.format("|cff00ff88WarTable:|r Class trainer cached (%d available, %d unavailable / %d services).", avail or 0, unavail or 0, total or 0))
+                end
             end
         end
+    elseif event == "TRAINER_CLOSED" then
+        trainerOpen = false
+        trainerAnnounced = false
     elseif event == "MAIL_SHOW" or event == "MAIL_INBOX_UPDATE" then
         mailOpen = true
         if not mailSavePending then

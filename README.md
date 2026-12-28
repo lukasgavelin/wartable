@@ -74,7 +74,7 @@ WarTable is currently submitted to CurseForge for review/approval.
 
 ```
 .
-├── WarTable.toc        # Addon manifest (Interface 16001, v1.1.0)
+├── WarTable.toc        # Addon manifest (Interface 16001, v1.1.1)
 ├── WarTable.lua        # Core addon logic, scanner, prompt builder, and UI
 ├── assets/
 │   ├── icon.png        # Project logo

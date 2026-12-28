@@ -5,6 +5,19 @@ All notable changes to **WarTable** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-28
+
+### Fixed
+- Filtered WoW's red `"Retrieving item information"` placeholder line out of `ParseTooltipData()` so it no longer leaks into `details` or triggers false `LOCKED:` entries (e.g. `Blueprint: Greenhouse` in the bank).
+- Fixed `unmetLines` dropping the right-hand type on two-column red tooltip lines (e.g. `One-Hand (Mace)` instead of just `One-Hand`, `Legs (Mail)` instead of just `Legs`).
+- Updated `CacheTrainerSpells()` to support both Classic (`name, subName, category`) and modern/alternate (`name, serviceType, texture, reqLevel, subText, category`) `GetTrainerServiceInfo()` return layouts, cache immediately on `TRAINER_SHOW` with a one-time chat confirmation, reset state on `TRAINER_CLOSED`, preserve `trainerServiceCount`/`trainerRawSample` diagnostics, and distinguish scanned-empty vs `"Not scanned yet"` in `Detail: Deep`.
+- Stopped already-met `Requires Level N` lines from triggering `id:<itemID>` on normal consumables (`matsMap`), keeping `id:` strictly for locked items and non-level requirements (e.g. `Requires First Aid (50)`).
+- Eliminated duplicate `req:N` + `LOCKED: req lvl N` tags on bag gear, recipes, and consumables.
+- Changed the profession separator in `ACCOUNT ALTS:` from `/` to `, ` for readability (e.g. `Cooking 26/75, Enchanting 50/75`).
+- Added consistent `CACHED MAILBOX` status (`Empty` or `Not scanned yet`) in `Detail: Deep`.
+- Capped `CACHED CLASS TRAINER` `[Unavailable]` output to `level + 10` at export time (preserving the full list in `WarTableDB`) and appended a compact hidden count to save tokens.
+- Fixed `hasTrainer` emitting an empty `CACHED CLASS TRAINER` header (and Rule 5 mention) in `Gear & Spec` + `Standard` mode when `[Available]` is empty.
+
 ## [1.1.0] - 2026-12-26
 
 ### Fixed
