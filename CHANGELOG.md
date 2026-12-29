@@ -5,6 +5,17 @@ All notable changes to **WarTable** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-12-29
+
+### Added
+- Registered `QUEST_TURNED_IN` safely to auto-track recently completed quests in `WarTableDB[charKey].completedQuests` (deduplicated rolling buffer of the latest 30, resolving title, quest-log header, and tags from the cached quest snapshot before removal with fallback to `C_QuestLog.GetTitleForQuestID` / `C_QuestLog.GetQuestTagInfo`).
+- Stored completed `[Dungeon]` quests separately in `WarTableDB[charKey].completedDungeonQuests` (up to 50) so normal open-world turn-ins do not push them out of the rolling buffer.
+- Exported compact zone-grouped `RECENTLY COMPLETED QUESTS` and `COMPLETED DUNGEON QUESTS` lines in `Briefing` and `Deep` (omitting duplicates between the two and skipping empty sections in `Standard`), synced into `EXTRA DATA CHECKS`.
+
+### Improved
+- Updated gold targets in `Bags & Gold` and `Briefing` with *WoW: Forever* riding costs: `level 40 Apprentice Riding (100g base / 90g Honored; first mount free)` for `< 40` and `level 60 Journeyman Riding (1,000g base / 900g Honored; first epic mount free via An Epic Ride)` for `40–59`.
+- Clarified in `EXTRA DATA CHECKS` that `TRAINED ACTIVE SPELLS` should still be cross-checked against player level even when `CACHED CLASS TRAINER` is uncached or omitted.
+
 ## [1.1.4] - 2026-12-28
 
 ### Added

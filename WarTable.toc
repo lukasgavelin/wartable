@@ -2,7 +2,7 @@
 ## Title: WarTable - AI Character & Leveling Coach
 ## Notes: Self-prompting character, gear, and bag exporter for AI coaching (/wartable)
 ## Author: WarTable
-## Version: 1.1.4
+## Version: 1.1.5
 ## X-Website: https://github.com/lukasgavelin/wartable
 ## SavedVariables: WarTableDB
 ## AddonCompartmentFunc: WarTable_OnAddonCompartmentClick

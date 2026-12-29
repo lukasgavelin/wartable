@@ -1,7 +1,9 @@
 local ADDON_NAME = ...
-local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.4"
+local ADDON_VERSION = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(ADDON_NAME or "WarTable", "Version")) or "1.1.5"
 
 local QUEST_LOG_CAP = 40
+local COMPLETED_QUESTS_LIMIT = 30
+local COMPLETED_DUNGEON_LIMIT = 50
 
 local frame = CreateFrame("Frame")
 local function SafeRegisterEvent(ev)
@@ -24,6 +26,7 @@ SafeRegisterEvent("TRAINER_CLOSED")
 SafeRegisterEvent("MAIL_SHOW")
 SafeRegisterEvent("MAIL_INBOX_UPDATE")
 SafeRegisterEvent("MAIL_CLOSED")
+SafeRegisterEvent("QUEST_TURNED_IN")
 
 local lastBgSave = 0
 local uiFrame = nil
@@ -514,13 +517,18 @@ local function GetQuests()
                     local failed = C_QuestLog.IsFailed and qid > 0 and C_QuestLog.IsFailed(qid)
                     local done = (C_QuestLog.IsComplete and qid > 0 and C_QuestLog.IsComplete(qid))
                         or (C_QuestLog.ReadyForTurnIn and qid > 0 and C_QuestLog.ReadyForTurnIn(qid))
+                    local tagName = ""
                     local tagStr = ""
                     if C_QuestLog.GetQuestTagInfo and qid > 0 then
                         local tagInfo = C_QuestLog.GetQuestTagInfo(qid)
-                        if tagInfo and tagInfo.tagName then tagStr = " [" .. tagInfo.tagName .. "]" end
+                        if tagInfo and tagInfo.tagName and tagInfo.tagName ~= "" then
+                            tagName = tagInfo.tagName
+                            tagStr = " [" .. tagName .. "]"
+                        end
                     end
                     if info.suggestedGroup and info.suggestedGroup > 1 and tagStr == "" then
-                        tagStr = string.format(" [Group:%d]", info.suggestedGroup)
+                        tagName = string.format("Group:%d", info.suggestedGroup)
+                        tagStr = " [" .. tagName .. "]"
                     end
                     local objParts = {}
                     if not done and not failed and C_QuestLog.GetQuestObjectives and qid > 0 then
@@ -543,6 +551,10 @@ local function GetQuests()
                     table.insert(quests, {
                         header = (currentHeader ~= "" and currentHeader) or "Other",
                         text = string.format("[%d] %s (id:%d)%s%s", lvl, info.title or "?", qid, tagStr, statusStr),
+                        id = qid > 0 and qid or nil,
+                        title = info.title or "?",
+                        level = lvl,
+                        tag = (tagName ~= "") and tagName or nil,
                     })
                 end
             end
@@ -1384,6 +1396,133 @@ local function CacheMailInbox()
     return true
 end
 
+local function IsDungeonQuestTag(tag)
+    return type(tag) == "string" and tag:lower():find("dungeon", 1, true) ~= nil
+end
+
+local function FindQuestInList(qList, questID)
+    if type(qList) ~= "table" then return nil end
+    local idNeedle = "(id:" .. questID .. ")"
+    for _, q in ipairs(qList) do
+        if type(q) == "table" then
+            if q.id == questID then
+                return q
+            end
+            if not q.id and type(q.text) == "string" and q.text:find(idNeedle, 1, true) then
+                return q
+            end
+        end
+    end
+    return nil
+end
+
+local function PushUniqueCompletedQuest(list, rec, maxItems)
+    for i = #list, 1, -1 do
+        if type(list[i]) == "table" and list[i].id == rec.id then
+            table.remove(list, i)
+        end
+    end
+    table.insert(list, 1, rec)
+    while #list > maxItems do
+        table.remove(list)
+    end
+end
+
+local function RecordCompletedQuest(questID)
+    questID = tonumber(questID)
+    if not questID or questID <= 0 then return false end
+    local entry = EnsureCurrentDBEntry()
+    if not entry then return false end
+
+    local match = FindQuestInList(entry.quests, questID)
+    if not match and cachedSnap and cachedSnap ~= entry then
+        match = FindQuestInList(cachedSnap.quests, questID)
+    end
+
+    local title, header, tag = nil, nil, nil
+    if match then
+        if match.header and match.header ~= "" and match.header ~= "Other" then
+            header = match.header
+        end
+        if match.title and match.title ~= "" and match.title ~= "?" then
+            title = match.title
+        elseif type(match.text) == "string" then
+            title = match.text:match("^%[%d+%]%s+(.-)%s+%(id:%d+%)")
+        end
+        if match.tag and match.tag ~= "" then
+            tag = match.tag
+        elseif type(match.text) == "string" then
+            local afterId = match.text:match("%(id:%d+%)%s*(.*)")
+            local bracketTag = afterId and afterId:match("^%[([^%]]+)%]")
+            if bracketTag and bracketTag ~= "COMPLETE" and bracketTag ~= "FAILED" then
+                tag = bracketTag
+            end
+        end
+    end
+
+    if not title or title == "" then
+        title = SafeCall(function()
+            return C_QuestLog and C_QuestLog.GetTitleForQuestID and C_QuestLog.GetTitleForQuestID(questID)
+        end, nil)
+    end
+    if not title or title == "" then
+        title = "Quest #" .. questID
+    end
+
+    if not tag and C_QuestLog and C_QuestLog.GetQuestTagInfo then
+        tag = SafeCall(function()
+            local ti = C_QuestLog.GetQuestTagInfo(questID)
+            return (ti and ti.tagName and ti.tagName ~= "") and ti.tagName or nil
+        end, nil)
+    end
+
+    local rec = {
+        id = questID,
+        title = title,
+        header = header,
+        tag = tag,
+        completedAt = date("%Y-%m-%d %H:%M"),
+    }
+
+    entry.completedQuests = type(entry.completedQuests) == "table" and entry.completedQuests or {}
+    PushUniqueCompletedQuest(entry.completedQuests, rec, COMPLETED_QUESTS_LIMIT)
+
+    if IsDungeonQuestTag(tag) then
+        entry.completedDungeonQuests = type(entry.completedDungeonQuests) == "table" and entry.completedDungeonQuests or {}
+        PushUniqueCompletedQuest(entry.completedDungeonQuests, rec, COMPLETED_DUNGEON_LIMIT)
+    end
+
+    return true
+end
+
+local function FormatCompletedQuestGroups(list, excludeIds)
+    if type(list) ~= "table" or #list == 0 then return "", 0 end
+    local grouped = {}
+    local headerOrder = {}
+    local count = 0
+    for _, q in ipairs(list) do
+        if type(q) == "table" and q.title and not (excludeIds and q.id and excludeIds[q.id]) then
+            local h = (q.header and q.header ~= "") and q.header or "Other"
+            if not grouped[h] then
+                grouped[h] = {}
+                table.insert(headerOrder, h)
+            end
+            local label = q.title
+            if q.tag and q.tag ~= "" and not IsDungeonQuestTag(q.tag) then
+                label = label .. " [" .. q.tag .. "]"
+            end
+            table.insert(grouped[h], label)
+            count = count + 1
+        end
+    end
+    if count == 0 then return "", 0 end
+    local parts = {}
+    for _, h in ipairs(headerOrder) do
+        table.insert(parts, "[" .. h .. "] " .. table.concat(grouped[h], ", "))
+    end
+    return table.concat(parts, "; "), count
+end
+
 local function GetAccountAlts(currentKey)
     local alts = {}
     local altCopper = 0
@@ -1501,6 +1640,8 @@ local function CollectSnapshot(deepMode, isBankEvent)
         trainerUpdated = existing.trainerUpdated,
         mail = existing.mail,
         mailUpdated = existing.mailUpdated,
+        completedQuests = existing.completedQuests,
+        completedDungeonQuests = existing.completedDungeonQuests,
     }
 
     WarTableDB[charKey] = snap
@@ -1539,6 +1680,7 @@ local function BuildPromptExport(forceRescan)
     local incTalents    = isDeep or (mode ~= "economy")
     local incEquipFull  = isDeep or (mode ~= "economy")
     local incQuests     = isDeep or (mode == "briefing")
+    local incCompletedQ = isDeep or (mode == "briefing")
     local incBagGear    = true
     local incBagRecipes = isDeep or (mode ~= "gear")
     local incBagSpecial = isDeep or (mode ~= "gear")
@@ -1570,6 +1712,21 @@ local function BuildPromptExport(forceRescan)
     local hasMail = incMail and type(snap.mail) == "table" and (snap.mail.count or 0) > 0
     local hasBank = incBank and HasBankData(snap.bank)
     local hasAlts = incAlts and #alts > 0
+    local dungeonCompletedIds = nil
+    local completedDungeonStr, completedDungeonCount = "", 0
+    if incCompletedQ and type(snap.completedDungeonQuests) == "table" and #snap.completedDungeonQuests > 0 then
+        dungeonCompletedIds = {}
+        for _, q in ipairs(snap.completedDungeonQuests) do
+            if type(q) == "table" and q.id then dungeonCompletedIds[q.id] = true end
+        end
+        completedDungeonStr, completedDungeonCount = FormatCompletedQuestGroups(snap.completedDungeonQuests, nil)
+    end
+    local completedQStr, completedQCount = "", 0
+    if incCompletedQ and type(snap.completedQuests) == "table" and #snap.completedQuests > 0 then
+        completedQStr, completedQCount = FormatCompletedQuestGroups(snap.completedQuests, dungeonCompletedIds)
+    end
+    local hasCompletedQ = completedQCount > 0
+    local hasCompletedDungeonQ = completedDungeonCount > 0
 
     local dataLines = {}
     local function addData(s) table.insert(dataLines, s) end
@@ -1695,6 +1852,18 @@ local function BuildPromptExport(forceRescan)
         for _, text in ipairs(legacy) do
             addData("  - " .. text)
         end
+    end
+
+    if hasCompletedQ then
+        addData("")
+        addData(string.format("RECENTLY COMPLETED QUESTS (%d): %s", completedQCount, completedQStr))
+    elseif incCompletedQ and isDeep and not hasCompletedDungeonQ then
+        addData("")
+        addData("RECENTLY COMPLETED QUESTS: None recorded yet (auto-tracks as you turn in quests).")
+    end
+    if hasCompletedDungeonQ then
+        if not hasCompletedQ then addData("") end
+        addData(string.format("COMPLETED DUNGEON QUESTS (%d): %s", completedDungeonCount, completedDungeonStr))
     end
 
     addData("")
@@ -1860,7 +2029,14 @@ local function BuildPromptExport(forceRescan)
 
     local extras = {}
     if hasSpells then
-        table.insert(extras, "cross-check TRAINED ACTIVE SPELLS against level " .. snap.level .. " to flag skipped core spell ranks (and low-priority ranks worth skipping to save gold)")
+        local trainerNote = (not hasTrainer) and " (even if CACHED CLASS TRAINER is uncached or omitted)" or ""
+        table.insert(extras, "cross-check TRAINED ACTIVE SPELLS against level " .. snap.level .. trainerNote .. " to flag skipped core spell ranks (and low-priority ranks worth skipping to save gold)")
+    end
+    if hasCompletedQ then
+        table.insert(extras, "check RECENTLY COMPLETED QUESTS to avoid recommending already-cleared hubs or quests")
+    end
+    if hasCompletedDungeonQ then
+        table.insert(extras, "check COMPLETED DUNGEON QUESTS so you do not recommend re-running completed one-and-done dungeon quests")
     end
     if hasTrainer then
         table.insert(extras, "review CACHED CLASS TRAINER unlearned spells/costs (noting any STALE level warning) to decide what to train vs skip")
@@ -1881,18 +2057,20 @@ local function BuildPromptExport(forceRescan)
         table.insert(extras, "note useful ACCOUNT ALTS synergies (profession cooldowns/materials or Total Account Gold support)")
     end
 
+    local goldGoal = "level 40 Apprentice Riding (100g base / 90g Honored; first mount free) & core training"
+    if snap.level >= 60 then
+        goldGoal = "endgame consumables, enchants, upgrades & alt funding"
+    elseif snap.level >= 40 then
+        goldGoal = "level 60 Journeyman Riding (1,000g base / 900g Honored; first epic mount free via An Epic Ride) & core training"
+    end
+
     if mode == "gear" then
         addPrompt("4. FOCUS (Gear & Spec Audit): (a) Evaluate talent synergy & next 5 talent points for " .. goalFull .. ", (b) Compare EQUIPPED GEAR vs Equippable Gear in Bags slot-by-slot using the exported tooltip stats (if MainHand is Two-Hand, ignore empty OffHand), (c) Flag empty/lagging slots and the easiest Forever quest/dungeon/reputation upgrades near level " .. snap.level .. ".")
     elseif mode == "economy" then
-        local goldGoal = "level 40 Apprentice Riding & core training"
-        if snap.level >= 60 then
-            goldGoal = "endgame consumables, enchants, upgrades & alt funding"
-        elseif snap.level >= 40 then
-            goldGoal = "level 60 Journeyman Riding / epic mount & core training"
-        end
         addPrompt("4. FOCUS (Bags & Gold Cleanup): (a) Give a clear action list for bag items (Turn-in / Auction House / Bank / Vendor / Keep) to fund " .. goldGoal .. " (note: Waylaid Crates require ANY ONE listed bundle, not all—report counts for each bundle option; never sell profession tools like Skinning Knife held in bags), (b) Respect [CAN LEARN] / [LOCKED: ...] / [ALREADY KNOWN] on recipes, (c) Check bag & Reagent Bag upgrade priority (only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...)) and flag profession bottlenecks/caps relative to level " .. snap.level .. ".")
     else
-        addPrompt("4. FOCUS (Session Briefing): Deliver 4 actionable sections: (1) Next Move & Route Options (next 1-3 levels; do NOT assume the player wants to stay in LOC): Compare (A) Best local / same-continent move, (B) Best zone or continent pivot (weighing fresh quest density & level brackets vs travel time via LOC, Hearth, CACHED FLIGHT PATHS, boats/zeppelins, and class travel spells such as Teleport: Moonglade / Astral Recall / portals), and (C) Dungeon batch (only when stacking quests once at mid-level). Trust exported {Turn-in: ...} lines on [COMPLETE] quests and verify via web search when absent—do NOT assume the quest-log header matches the turn-in zone. Pick one winner and end with a numbered Step 1 -> Step 2 -> Step 3 plan naming exact hubs, pickups, and turn-in order. (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks). (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. " (if MainHand is Two-Hand, ignore empty OffHand; only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...); Waylaid Crates require ONE listed bundle, not all—report counts for each bundle option). (4) Gold & Profession Discipline (respect recipe tags & AT CAP!/NEAR CAP flags; never sell profession tools like Skinning Knife held in bags).")
+        local ridingNote = (snap.level < 60) and ("target: " .. goldGoal .. "; ") or ""
+        addPrompt("4. FOCUS (Session Briefing): Deliver 4 actionable sections: (1) Next Move & Route Options (next 1-3 levels; do NOT assume the player wants to stay in LOC): Compare (A) Best local / same-continent move, (B) Best zone or continent pivot (weighing fresh quest density & level brackets vs travel time via LOC, Hearth, CACHED FLIGHT PATHS, boats/zeppelins, and class travel spells such as Teleport: Moonglade / Astral Recall / portals), and (C) Dungeon batch (only when stacking quests once at mid-level). Trust exported {Turn-in: ...} lines on [COMPLETE] quests and verify via web search when absent—do NOT assume the quest-log header matches the turn-in zone. Pick one winner and end with a numbered Step 1 -> Step 2 -> Step 3 plan naming exact hubs, pickups, and turn-in order. (2) Missed Forever Multipliers (check ACTIVE BUFFS vs food/sleeping bag tooltips in bags, Camping & Legacy perks). (3) Gear Bottlenecks & Bag Swaps for " .. goalFull .. " (if MainHand is Two-Hand, ignore empty OffHand; only suggest equipping a bag if it has more slots than the smallest bag in BAGS (bags: ...); Waylaid Crates require ONE listed bundle, not all—report counts for each bundle option). (4) Gold & Profession Discipline (" .. ridingNote .. "respect recipe tags & AT CAP!/NEAR CAP flags; never sell profession tools like Skinning Knife held in bags).")
     end
 
     if #extras > 0 then
@@ -2089,7 +2267,7 @@ function WarTable_OnAddonCompartmentClick()
     ToggleWarTableUI()
 end
 
-frame:SetScript("OnEvent", function(_, event)
+frame:SetScript("OnEvent", function(_, event, arg1)
     if event == "BANKFRAME_OPENED" then
         bankOpen = true
         CollectSnapshot(false, true)
@@ -2177,6 +2355,8 @@ frame:SetScript("OnEvent", function(_, event)
         end
     elseif event == "MAIL_CLOSED" then
         mailOpen = false
+    elseif event == "QUEST_TURNED_IN" then
+        RecordCompletedQuest(arg1)
     elseif event == "PLAYER_ENTERING_WORLD" then
         LoadUIState()
         if C_Timer and C_Timer.After then
